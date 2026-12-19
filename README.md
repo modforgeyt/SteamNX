@@ -5,20 +5,6 @@ Linux). Sign in with the Steam app on your phone by QR code, see your library,
 download your own games straight from Steam to the SD card, and start Windows
 games through Autorun (formerly Wine-NX).
 
-SteamNX 1.0.0 beta 2, by Modforge, looks and works like a handheld game console's own menus: a
-**Home** screen with a shelf of your recent games and news for them, a side
-menu, a **Library** grid with **Installed** and **Not installed** tabs, and a
-game page with the game's art, a Play button and the game's updates and news
-under it. The look is drawn by this app; it uses no Valve logos or artwork.
-It installs and updates Autorun by itself, so this NRO is the only file you
-put on the SD card.
-
-**Status: built, not yet tested on a real Switch.** The screenshots in
-`screenshots/` are desktop renders of the same interface code with sample
-data and made-up sample cover art, not photos from a Switch. On the Switch the
-covers come from Steam's image server; that part couldn't be tested from the
-build machine.
-
 ## What you need
 
 - Wi-Fi, and free space on the SD card for Autorun (the Autorun screen
