@@ -1,0 +1,15 @@
+# Build output
+build/
+*.elf
+*.nro
+*.nacp
+*.nso
+*.pfs0
+*.lst
+*.map
+*.zip
+
+# Editor and OS files
+.DS_Store
+*.swp
+*~

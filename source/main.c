@@ -1,0 +1,2494 @@
+/* SteamNX - an unofficial Steam library, downloader and Autorun
+ * launcher for Nintendo Switch homebrew (Atmosphere, no Linux).
+ *
+ * Copyright (C) 2026 Modforge (SteamNX).
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation; either version 2.1 of the License, or (at
+ * your option) any later version. See LICENSE.
+ *
+ * The Steam sign-in and download engine in source/steam is taken from
+ * CorkDeck (https://github.com/plv890/CorkDeck, LGPL-2.1-or-later). Games
+ * are started with Autorun (https://github.com/autorunhq/autorun), which this
+ * app installs and updates itself (source/autorun_setup.c). This file
+ * is the user interface only: it never sees a password, and the sign-in
+ * challenge and tokens are never written to any log. */
+#include <switch.h>
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+#include <curl/curl.h>
+#include <dirent.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <unistd.h>
+#include "autorun_setup.h"
+#include "pe_scan.h"
+#include "covers.h"
+#include "news.h"
+#include "qrcodegen.h"
+#include "self_update.h"
+#include "steam_provider.h"
+#include "steam_storage.h"
+#include "ui.h"
+#include "steplog.h"
+
+#define ROOT "sdmc:/switch/wine"
+#define RUNTIME ROOT "/wine-nx-runtime.nro"
+#define DRIVE_C ROOT "/drive_c/"
+#define QUAKE3_APP 2200u
+#define QUAKE3_ARGS "+set r_mode -1 +set r_customwidth 1280 +set r_customheight 720 +set r_fullscreen 1"
+
+/* Library grid */
+#define COLS 7
+#define TILE_W 144
+#define TILE_H 216
+#define GAP_X 24
+#define PITCH 260 /* row height, with room for the name above the chosen game */
+#define GRID_X ((SW - (COLS * TILE_W + (COLS - 1) * GAP_X)) / 2)
+#define VIEW_TOP 134
+#define VIEW_BOTTOM (SH - 62)
+#define FIRST_ROW (VIEW_TOP + 42)
+
+/* Touch targets */
+enum { H_TAB = 100, H_ACT = 200, H_DLG = 300, H_ROW = 400, H_SIGNIN = 500, H_TOGGLE = 501, H_BACK = 502, H_MENU = 503, H_MENU_CLOSE = 504, H_AR = 700,
+       H_MENU_ITEM = 800, H_SHELF = 850, H_CARD = 900, H_NEWS = 950, H_TILE = 1000 };
+
+/* Colours of the Deck-style look */
+static const SDL_Color C_BG = {14, 20, 27, 255}, C_PANEL = {30, 38, 48, 235}, C_PLAY = {84, 186, 64, 255};
+
+/* QR code of the sign-in link Steam sends. The link is drawn, never stored. */
+static void draw_qr(const char *payload, int x, int y, int size)
+{
+    static uint8_t qr[qrcodegen_BUFFER_LEN_MAX], tmp[qrcodegen_BUFFER_LEN_MAX];
+    int n, scale, i, j, off;
+    if (!payload[0] || !qrcodegen_encodeText(payload, tmp, qr, qrcodegen_Ecc_MEDIUM, qrcodegen_VERSION_MIN,
+                                             qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, true))
+        return;
+    n = qrcodegen_getSize(qr);
+    scale = size / (n + 8);
+    if (scale < 1) scale = 1;
+    off = (size - scale * n) / 2;
+    rrect(x, y, size, size, 18, C_WHITE);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+    for (j = 0; j < n; ++j)
+        for (i = 0; i < n; ++i)
+            if (qrcodegen_getModule(qr, i, j)) {
+                SDL_Rect rc = {x + off + i * scale, y + off + j * scale, scale, scale};
+                SDL_RenderFillRect(ren, &rc);
+            }
+    memset(tmp, 0, sizeof(tmp));
+    memset(qr, 0, sizeof(qr));
+}
+
+/* ---------- helpers ---------- */
+static void human(uint64_t b, char out[32])
+{
+    if (b >= 1024ull * 1024 * 1024) snprintf(out, 32, "%.2f GB", b / (1024.0 * 1024 * 1024));
+    else if (b >= 1024ull * 1024) snprintf(out, 32, "%.1f MB", b / (1024.0 * 1024));
+    else snprintf(out, 32, "%llu KB", (unsigned long long)(b / 1024));
+}
+
+static uint64_t free_space(void)
+{
+    struct statvfs v;
+    if (statvfs("sdmc:/", &v)) return 0;
+    return (uint64_t)v.f_bavail * (uint64_t)v.f_frsize;
+}
+
+static int is_file(const char *p)
+{
+    struct stat st;
+    return !lstat(p, &st) && S_ISREG(st.st_mode);
+}
+
+static int is_dir(const char *p)
+{
+    struct stat st;
+    return !lstat(p, &st) && S_ISDIR(st.st_mode);
+}
+
+static int keyboard(const char *title, const char *initial, char *out, size_t size)
+{
+    SwkbdConfig k;
+    Result rc;
+    char result[512] = {0};
+    if (size > sizeof(result)) size = sizeof(result);
+    if (R_FAILED(swkbdCreate(&k, 0))) return 0;
+    swkbdConfigMakePresetDefault(&k);
+    swkbdConfigSetHeaderText(&k, title);
+    swkbdConfigSetGuideText(&k, title);
+    if (initial && initial[0]) swkbdConfigSetInitialText(&k, initial);
+    swkbdConfigSetStringLenMax(&k, (u32)(size - 1));
+    rc = swkbdShow(&k, result, size);
+    swkbdClose(&k);
+    if (R_FAILED(rc)) return 0;
+    result[strcspn(result, "\r\n")] = 0;
+    snprintf(out, size, "%s", result);
+    memset(result, 0, sizeof(result));
+    return 1;
+}
+
+static const char *sign_in_error(unsigned int code)
+{
+    switch (code) {
+    case 2: case 102: return "No connection to Steam. Check the Switch's Wi-Fi and try again.";
+    case 103: return "Secure connection to Steam failed. Check the Switch's date and time.";
+    case 104: case 106: case 4: case 6: return "Steam isn't answering right now. Try again later.";
+    case 1027: return "The QR code expired. Press A for a new one.";
+    case 1084: return "Steam's rate limit was reached. Wait a while, then try again.";
+    case 1015: return "Steam denied this sign-in.";
+    case 1065: case 1088: return "Wrong Steam Guard code. Try again.";
+    case 3401: return "Can't read or save the saved sign-in on the SD card.";
+    case 3402: case 3403: return "The saved sign-in can't be used any more. Sign in again.";
+    default: return "Sign-in failed. Press A to try again.";
+    }
+}
+
+static const char *download_error(unsigned int code)
+{
+    if (code >= 2000 && code < 3000) return "The connection to Steam dropped. It retries by itself, or press A to resume.";
+    switch (code) {
+    case 1015: return "Steam says this account has no licence for these files.";
+    case 3001: case 3002: return "Steam's information about this game is missing or invalid.";
+    case 3004: return "No Steam download server could be used.";
+    case 3101: return "SD card error. Check the SD card.";
+    case 3102: return "Not enough free space on the SD card.";
+    case 3103: return "A file failed its check. Press A to resume and repair it.";
+    case 3104: return "Unsafe or unsupported install path.";
+    case 3105: return "Steam has no Windows files for this game, or it's already installed.";
+    case 3106: return "Steam download server or network error. Press A to resume.";
+    case 3107: return "Paused. Downloaded files are kept.";
+    case 3110: return "A partial download from another game version is in the way. Delete the download first.";
+    case 3111: return "This game has no files in your language.";
+    case 3112: return "Couldn't remove all partial files. Press X to try again.";
+    default: return "Download failed. Details are in sdmc:/switch/wine/logs/steam-download-failures.log";
+    }
+}
+
+static const char *download_state_name(enum steam_download_state s)
+{
+    switch (s) {
+    case STEAM_DOWNLOAD_PLANNING: return "Preparing";
+    case STEAM_DOWNLOAD_MANIFESTS: return "Getting file list";
+    case STEAM_DOWNLOAD_FILES: return "Downloading";
+    case STEAM_DOWNLOAD_VERIFYING: return "Verifying";
+    case STEAM_DOWNLOAD_COMMITTING: return "Finishing install";
+    case STEAM_DOWNLOAD_COMPLETE: return "Installed";
+    case STEAM_DOWNLOAD_CANCELLED: return "Paused";
+    case STEAM_DOWNLOAD_ERROR: return "Stopped";
+    case STEAM_DOWNLOAD_CLEANING: return "Deleting partial download";
+    case STEAM_DOWNLOAD_DISCARDED: return "Download deleted";
+    default: return "";
+    }
+}
+
+static int partial_download(uint32_t app)
+{
+    char p[256];
+    struct stat st;
+    snprintf(p, sizeof(p), ROOT "/steam/staging/%u", app);
+    return !lstat(p, &st) && S_ISDIR(st.st_mode);
+}
+
+/* Size recorded at install time in the game's own install marker. */
+static uint64_t installed_size(const char *dir)
+{
+    char p[640], line[256];
+    unsigned long long size = 0;
+    FILE *f;
+    if (!dir[0] || snprintf(p, sizeof(p), "%s/autorun-steam-install.ini", dir) >= (int)sizeof(p) || !(f = fopen(p, "r"))) return 0;
+    while (fgets(line, sizeof(line), f))
+        if (!strncmp(line, "size=", 5)) size = strtoull(line + 5, NULL, 10);
+    fclose(f);
+    return size;
+}
+
+/* quake3.exe -> quake3<suffix>, beside it. Autorun reads a program's own
+ * files there: .args.txt (command line), .box64.txt (Box64 options) and
+ * .wine-nx.txt (its settings, such as d3d=dxvk). */
+static int side_path(const char *exe, const char *suffix, char out[600])
+{
+    size_t n = strlen(exe), k = strlen(suffix);
+    if (n < 4 || n - 4 + k >= 600 || strcasecmp(exe + n - 4, ".exe")) return 0;
+    memcpy(out, exe, n - 4);
+    strcpy(out + n - 4, suffix);
+    return 1;
+}
+
+/* quake3.exe -> quake3.args.txt, which Autorun reads as the command line. */
+static int args_path(const char *exe, char out[600])
+{
+    return side_path(exe, ".args.txt", out);
+}
+
+static void read_args(const char *exe, char out[256])
+{
+    char p[600];
+    FILE *f;
+    out[0] = 0;
+    if (!args_path(exe, p) || !(f = fopen(p, "r"))) return;
+    if (!fgets(out, 256, f)) out[0] = 0;
+    fclose(f);
+    out[strcspn(out, "\r\n")] = 0;
+}
+
+static int write_args(const char *exe, const char *args)
+{
+    char p[600], tmp[610];
+    FILE *f;
+    int ok;
+    if (!args_path(exe, p) || strpbrk(args, "\r\n")) return 0;
+    if (!args[0]) return !unlink(p) || errno == ENOENT;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", p);
+    if (!(f = fopen(tmp, "w"))) return 0;
+    ok = fprintf(f, "%s\n", args) > 0;
+    if (fclose(f)) ok = 0;
+    if (ok) { unlink(p); ok = !rename(tmp, p); }
+    if (!ok) unlink(tmp);
+    return ok;
+}
+
+/* Speed presets: Box64 code generation options, one per line in the
+ * program's .box64.txt, as Autorun documents. Values are from Box64's own
+ * usage guide. They only apply when Autorun runs the game with Box64. */
+static const struct { const char *name, *about, *lines; } presets[] = {
+    {"Autorun default", "Box64's own settings. Start here, and change only if the game is slow or crashes.", ""},
+    {"Faster", "Builds bigger blocks of translated code, which Box64's guide suggests for Wine games.",
+     "BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=512\n"},
+    {"Fastest", "Also skips some exact x86 checks and uses quicker x87 math. Can cause glitches or crashes.",
+     "BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=1024\nBOX64_DYNAREC_SAFEFLAGS=0\nBOX64_DYNAREC_WEAKBARRIER=2\nBOX64_DYNAREC_X87DOUBLE=1\n"},
+    {"Many threads", "For Unity games and others that use many threads or make code while running.",
+     "BOX64_DYNAREC_BIGBLOCK=0\nBOX64_DYNAREC_WAIT=0\n"},
+    {"Stable", "Slower, but closer to a real PC. Try it if a game crashes, freezes or draws wrong.",
+     "BOX64_DYNAREC_BIGBLOCK=1\nBOX64_DYNAREC_STRONGMEM=1\nBOX64_DYNAREC_SAFEFLAGS=2\nBOX64_DYNAREC_FASTNAN=0\nBOX64_DYNAREC_FASTROUND=0\nBOX64_DYNAREC_CALLRET=0\n"},
+    {"Low memory", "Frees translated code the game no longer runs. For long sessions or games that run out of memory.",
+     "BOX64_DYNAREC_PURGE=1\n"},
+};
+#define PRESET_COUNT ((int)(sizeof(presets) / sizeof(presets[0])))
+
+/* Reads a small text file whole. -1 if missing, -2 if unreadable or too big. */
+static long read_small(const char *p, char *buf, size_t cap)
+{
+    FILE *f = fopen(p, "rb");
+    size_t n;
+    if (!f) return errno == ENOENT ? -1 : -2;
+    n = fread(buf, 1, cap, f);
+    if (ferror(f) || n == cap) { fclose(f); return -2; }
+    fclose(f);
+    buf[n] = 0;
+    if (memchr(buf, 0, n)) return -2;
+    return (long)n;
+}
+
+static int write_small(const char *p, const char *data, size_t n)
+{
+    char tmp[620];
+    FILE *f;
+    int ok;
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", p) >= (int)sizeof(tmp) || !(f = fopen(tmp, "wb"))) return 0;
+    ok = fwrite(data, 1, n, f) == n;
+    if (fclose(f)) ok = 0;
+    if (ok) { unlink(p); ok = !rename(tmp, p); }
+    if (!ok) unlink(tmp);
+    return ok;
+}
+
+/* The preset a program uses: its index, or -1 for a .box64.txt that isn't one
+ * of ours (yours or Autorun's), -2 when it can't be read. */
+static int preset_of(const char *exe)
+{
+    char p[600], buf[4096], *w, *r;
+    long n;
+    int k;
+    if (!side_path(exe, ".box64.txt", p)) return -2;
+    n = read_small(p, buf, sizeof(buf));
+    if (n == -1) return 0;
+    if (n < 0) return -2;
+    for (r = w = buf; *r; ++r) if (*r != '\r') *w++ = *r; /* Windows line ends */
+    *w = 0;
+    for (k = 1; k < PRESET_COUNT; ++k) if (!strcmp(buf, presets[k].lines)) return k;
+    return -1;
+}
+
+/* Sets a preset. A .box64.txt that isn't ours is kept as .box64.txt.old the
+ * first time; if that name is taken, nothing is changed. */
+static int set_preset(const char *exe, int k, char *why, size_t whylen)
+{
+    char p[600], old[610];
+    int cur = preset_of(exe);
+    struct stat st;
+    if (k < 0 || k >= PRESET_COUNT || !side_path(exe, ".box64.txt", p)) return 0;
+    if (cur == -2) { snprintf(why, whylen, "Couldn't read the game's Box64 settings file."); return 0; }
+    if (cur == -1) {
+        snprintf(old, sizeof(old), "%s.old", p);
+        if (!lstat(old, &st)) {
+            snprintf(why, whylen, "The game has its own Box64 settings, and a .old copy already exists. Nothing was changed.");
+            return 0;
+        }
+        if (rename(p, old)) { snprintf(why, whylen, "Couldn't keep the game's own Box64 settings. Nothing was changed."); return 0; }
+    }
+    if (!k) {
+        if (unlink(p) && errno != ENOENT) { snprintf(why, whylen, "Couldn't remove the preset file."); return 0; }
+    } else if (!write_small(p, presets[k].lines, strlen(presets[k].lines))) {
+        snprintf(why, whylen, "Couldn't save the preset.");
+        return 0;
+    }
+    if (cur == -1) snprintf(why, whylen, "Your own Box64 settings were kept beside it as .box64.txt.old.");
+    return 1;
+}
+
+/* The line "d3d=..." in a program's .wine-nx.txt, if any. */
+static const char *d3d_line(const char *line)
+{
+    while (*line == ' ' || *line == '\t') ++line;
+    if (strncasecmp(line, "d3d", 3)) return NULL;
+    line += 3;
+    while (*line == ' ' || *line == '\t') ++line;
+    return *line == '=' ? line + 1 : NULL;
+}
+
+/* 1 if the program uses DXVK, 0 for Wine's own Direct3D, -1 if unreadable. */
+static int uses_dxvk(const char *exe)
+{
+    char p[600], buf[16384], *line, *next;
+    long n;
+    int dxvk = 0;
+    if (!side_path(exe, ".wine-nx.txt", p)) return -1;
+    n = read_small(p, buf, sizeof(buf));
+    if (n == -1) return 0;
+    if (n < 0) return -1;
+    for (line = buf; line && *line; line = next) {
+        const char *v;
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        if ((v = d3d_line(line))) {
+            while (*v == ' ' || *v == '\t') ++v;
+            dxvk = !strncasecmp(v, "dxvk", 4) && (!v[4] || v[4] == '\r' || v[4] == ' ' || v[4] == '\t');
+        }
+    }
+    return dxvk;
+}
+
+/* Switches the renderer, keeping every other line of the file. Without a
+ * d3d line Autorun uses Wine's own Direct3D. */
+static int set_dxvk(const char *exe, int on)
+{
+    char p[600], buf[16384], out[16400], *line, *next;
+    size_t used = 0;
+    long n;
+    if (!side_path(exe, ".wine-nx.txt", p)) return 0;
+    n = read_small(p, buf, sizeof(buf));
+    if (n == -2) return 0;
+    if (n == -1) buf[0] = 0;
+    for (line = buf; *line; line = next) {
+        size_t len;
+        next = strchr(line, '\n');
+        len = next ? (size_t)(next - line) + 1 : strlen(line);
+        next = line + len;
+        {
+            size_t end = len - (line[len - 1] == '\n'); /* index just past the text */
+            char c = line[end];
+            int is_d3d;
+            line[end] = 0;
+            is_d3d = d3d_line(line) != NULL;
+            line[end] = c;
+            if (is_d3d) continue;
+        }
+        memcpy(out + used, line, len);
+        used += len;
+        if (line[len - 1] != '\n') out[used++] = '\n';
+    }
+    if (on) { memcpy(out + used, "d3d=dxvk\n", 9); used += 9; }
+    if (!used) return !unlink(p) || errno == ENOENT;
+    return write_small(p, out, used);
+}
+
+/* How a game uses Steam's steam_api.dll: STEAM_API_NONE when it doesn't ship one,
+ * STEAM_API_OPTIONAL when it ships one but the .exe doesn't import it (it may load
+ * it itself and carry on without it), STEAM_API_REQUIRED when the .exe imports it,
+ * so Windows won't start it without the Steam client. Remembered per file, since
+ * the game page asks every second. */
+enum { STEAM_API_NONE, STEAM_API_OPTIONAL, STEAM_API_REQUIRED };
+static int steam_api_use(const char *exe)
+{
+    static char last[512];
+    static struct stat last_st;
+    static int last_r;
+    char dir[600], p[640];
+    char *slash;
+    struct stat st;
+    int ships, imp;
+    if (stat(exe, &st)) return STEAM_API_NONE;
+    if (!strcmp(last, exe) && st.st_size == last_st.st_size && st.st_mtime == last_st.st_mtime) return last_r;
+    snprintf(dir, sizeof(dir), "%s", exe);
+    if (!(slash = strrchr(dir, '/'))) return STEAM_API_NONE;
+    *slash = 0;
+    snprintf(p, sizeof(p), "%s/steam_api.dll", dir);
+    ships = is_file(p);
+    snprintf(p, sizeof(p), "%s/steam_api64.dll", dir);
+    ships = ships || is_file(p);
+    imp = pe_imports_steam_api(exe);
+    snprintf(last, sizeof(last), "%s", exe);
+    last_st = st;
+    /* An .exe that can't be read is judged by the DLL alone, as before. */
+    last_r = imp > 0 ? STEAM_API_REQUIRED : ships ? STEAM_API_OPTIONAL : STEAM_API_NONE;
+    return last_r;
+}
+
+static int full_memory(void)
+{
+    AppletType t = appletGetAppletType();
+    return t == AppletType_Application || t == AppletType_SystemApplication;
+}
+
+/* Exe files in the game folder, up to two folders deep, for picking what to start. */
+#define MAX_EXES 48
+static char exes[MAX_EXES][512];
+static int exe_count;
+static void find_exes(const char *dir, int depth)
+{
+    DIR *d;
+    struct dirent *e;
+    if (depth > 2 || exe_count >= MAX_EXES || !(d = opendir(dir))) return;
+    while ((e = readdir(d)) && exe_count < MAX_EXES) {
+        char p[512];
+        struct stat st;
+        size_t n = strlen(e->d_name);
+        if (e->d_name[0] == '.' || snprintf(p, sizeof(p), "%s/%s", dir, e->d_name) >= (int)sizeof(p) || lstat(p, &st)) continue;
+        if (S_ISDIR(st.st_mode)) find_exes(p, depth + 1);
+        else if (S_ISREG(st.st_mode) && n > 4 && !strcasecmp(e->d_name + n - 4, ".exe"))
+            snprintf(exes[exe_count++], sizeof(exes[0]), "%s", p);
+    }
+    closedir(d);
+}
+
+/* Hands the game to Autorun. Returns 1 when this app should now exit. */
+static int launch(const char *exe, char *why, size_t whylen)
+{
+    char argv[1024];
+    if (!is_file(RUNTIME)) {
+        snprintf(why, whylen, "Autorun isn't installed yet. Install it from the Autorun screen.");
+        return 0;
+    }
+    if (strncmp(exe, DRIVE_C, strlen(DRIVE_C)) || strchr(exe, '"') || strlen(exe) > 480 || !is_file(exe)) {
+        snprintf(why, whylen, "The game's program file is missing or in an unsupported place.");
+        return 0;
+    }
+    if (!envHasNextLoad()) {
+        snprintf(why, whylen, "This loader can't start another program. Open the app from the Homebrew Menu.");
+        return 0;
+    }
+    if (snprintf(argv, sizeof(argv), "%s \"%s\"", RUNTIME, exe) >= (int)sizeof(argv) ||
+        R_FAILED(envSetNextLoad(RUNTIME, argv))) {
+        snprintf(why, whylen, "Couldn't hand the game to Autorun.");
+        return 0;
+    }
+    return 1;
+}
+
+/* Verify and update. Steam's engine resumes a download from files already in
+ * its staging folder, checking each one (size and SHA-1) against the current
+ * manifests and fetching only what is missing, damaged or changed. So the
+ * installed folder goes back into staging and is installed again. The game
+ * can't be played until that finishes; it resumes like any paused download. */
+static int verify_game(struct steam_provider *p, uint32_t app, char *why, size_t whylen)
+{
+    char final[512], stage[512], record[512];
+    struct stat st;
+    if (!steam_storage_directory(ROOT, app, final)) { snprintf(why, whylen, "The game isn't installed."); return 0; }
+    snprintf(stage, sizeof(stage), ROOT "/steam/staging/%u", app);
+    snprintf(record, sizeof(record), ROOT "/steam/installed/%u.path", app);
+    if (!lstat(stage, &st)) { snprintf(why, whylen, "A partial download of this game is already on the SD card."); return 0; }
+    mkdir(ROOT "/steam", 0777);
+    if (mkdir(ROOT "/steam/staging", 0777) && errno != EEXIST) { snprintf(why, whylen, "SD card error."); return 0; }
+    if (rename(final, stage)) { snprintf(why, whylen, "Couldn't move the game for checking (SD error %d).", errno); return 0; }
+    if (unlink(record) && errno != ENOENT) {
+        rename(stage, final);
+        snprintf(why, whylen, "SD card error.");
+        return 0;
+    }
+    steam_provider_forget_install(p, app);
+    if (!steam_provider_install(p, app)) {
+        snprintf(why, whylen, "The check is ready. Press A on the game to start it.");
+        return 0;
+    }
+    return 1;
+}
+
+/* ---------- the library, split into installed and not installed ---------- */
+static struct steam_game *lib;
+static size_t lib_n, lib_cap, *tab_list[2], tab_n[2];
+static unsigned int lib_gen;
+static int lib_ok;
+static char lib_search[64];
+
+static int contains(const char *hay, const char *needle)
+{
+    size_t i, j, n = strlen(needle);
+    if (!n) return 1;
+    for (i = 0; hay[i]; ++i) {
+        for (j = 0; j < n && hay[i + j]; ++j)
+            if (tolower((unsigned char)hay[i + j]) != tolower((unsigned char)needle[j])) break;
+        if (j == n) return 1;
+    }
+    return 0;
+}
+
+/* Copies the library when Steam's copy changes. Returns 1 if it did. */
+static int library_sync(struct steam_provider *p, const struct steam_library_view *lv, const char *search)
+{
+    size_t off = 0, total = 0, n, i;
+    if (lib_ok && lv->generation == lib_gen && !strcmp(search, lib_search)) return 0;
+    lib_n = 0;
+    for (;;) {
+        if (lib_cap - lib_n < 128) {
+            size_t cap = lib_cap ? lib_cap * 2 : 512;
+            struct steam_game *g;
+            size_t *a, *b;
+            if (cap > 65536 || !(g = realloc(lib, cap * sizeof(*g)))) break;
+            lib = g;
+            if (!(a = realloc(tab_list[0], cap * sizeof(*a)))) break;
+            tab_list[0] = a;
+            if (!(b = realloc(tab_list[1], cap * sizeof(*b)))) break;
+            tab_list[1] = b;
+            lib_cap = cap;
+        }
+        n = steam_provider_library_page(p, NULL, off, lib + lib_n, 128, &total);
+        lib_n += n;
+        off += n;
+        if (!n || off >= total) break;
+    }
+    tab_n[0] = tab_n[1] = 0;
+    for (i = 0; i < lib_n; ++i) {
+        int t = lib[i].installed == 1 ? 0 : 1;
+        if (search[0] && !contains(lib[i].name, search)) continue;
+        tab_list[t][tab_n[t]++] = i;
+    }
+    lib_gen = lv->generation;
+    lib_ok = 1;
+    snprintf(lib_search, sizeof(lib_search), "%s", search);
+    return 1;
+}
+
+static const struct steam_game *find_game(uint32_t app)
+{
+    size_t i;
+    for (i = 0; i < lib_n; ++i)
+        if (lib[i].app_id == app) return lib + i;
+    return NULL;
+}
+
+/* ---------- Switch status: clock, Wi-Fi, battery ---------- */
+static struct { Uint32 at; u32 battery; int wifi, online, psm, nifm; } sys;
+
+static void sys_poll(Uint32 now)
+{
+    NifmInternetConnectionType type;
+    NifmInternetConnectionStatus status;
+    u32 strength = 0, battery = 0;
+    if (sys.at && now - sys.at < 2000) return;
+    sys.at = now | 1;
+    sys.battery = sys.psm && R_SUCCEEDED(psmGetBatteryChargePercentage(&battery)) ? battery : 0;
+    if (sys.nifm && R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &strength, &status))) {
+        sys.online = status == NifmInternetConnectionStatus_Connected;
+        sys.wifi = (int)strength;
+    } else {
+        sys.online = 0;
+        sys.wifi = 0;
+    }
+}
+
+/* ---------- pieces of the screens ---------- */
+static SDL_Rect clip_push(int x, int y, int w, int h)
+{
+    SDL_Rect old = {0, 0, 0, 0}, want = {x, y, w, h}, both;
+    if (SDL_RenderIsClipEnabled(ren)) SDL_RenderGetClipRect(ren, &old);
+    if (old.w && old.h) {
+        if (!SDL_IntersectRect(&old, &want, &both)) both = (SDL_Rect){x, y, 0, 0};
+    } else both = want;
+    if (!both.w || !both.h) both = (SDL_Rect){-10, -10, 1, 1};
+    SDL_RenderSetClipRect(ren, &both);
+    return old;
+}
+static void clip_pop(SDL_Rect old) { SDL_RenderSetClipRect(ren, old.w && old.h ? &old : NULL); }
+
+static int pct(const struct steam_download_view *dl) { return dl->total ? (int)(dl->downloaded * 100 / dl->total) : 0; }
+
+static void pill_text(int x, int y, const char *s, SDL_Color dot)
+{
+    int w = text_width(f_tiny, s) + 34;
+    rrect(x, y, w, 24, 12, (SDL_Color){0, 0, 0, 175});
+    rrect(x + 9, y + 8, 8, 8, 4, dot);
+    text(f_tiny, x + 23, y + 12 - TTF_FontHeight(f_tiny) / 2, C_TEXT, AL_LEFT, 0, "%s", s);
+}
+
+/* One game's cover, or a coloured card with its name when Steam has no art. */
+static void tile(const struct steam_game *g, int x, int y, int w, int h, int badges, const struct steam_download_view *dl)
+{
+    const struct cover *c = covers_get(g->app_id);
+    int r = w / 11;
+    SDL_Rect old = clip_push(x, y, w, h);
+    if (c && c->kind != COVER_NONE && c->tile) {
+        SDL_Rect d = {x, y, w, h};
+        SDL_RenderCopy(ren, c->tile, NULL, &d);
+        if (c->kind == COVER_ICON) /* a header picture already shows the name */
+            text_wrap(f_tile, x + w / 2, y + h * 64 / 100, C_TEXT, w - 20, "%s", g->name);
+    } else {
+        rrect(x, y, w, h, r, app_color(g->app_id, 1));
+        text_wrap(f_tile, x + w / 2, y + h * 36 / 100, C_TEXT, w - 20, "%s", g->name);
+    }
+    if (badges) {
+        int active = dl->app_id == g->app_id && steam_download_active(dl->state);
+        int paused = g->installed == 2 || (dl->app_id == g->app_id && (dl->state == STEAM_DOWNLOAD_CANCELLED || dl->state == STEAM_DOWNLOAD_ERROR));
+        if (active) {
+            rrect(x + 8, y + h - 36, w - 16, 28, 14, (SDL_Color){0, 0, 0, 190});
+            progress(x + 18, y + h - 25, w - 72, 6, dl->total ? (double)dl->downloaded / dl->total : 0, C_ACCENT);
+            text(f_tiny, x + w - 16, y + h - 22 - TTF_FontHeight(f_tiny) / 2 + 2, C_TEXT, AL_RIGHT, 0, "%d%%", pct(dl));
+        } else if (g->installed == 1) pill_text(x + 8, y + h - 32, "Installed", C_GOOD);
+        else if (paused) pill_text(x + 8, y + h - 32, "Paused", C_WARN);
+        if (g->shared) pill_text(x + 8, y + 8, "Family", C_DIM);
+    }
+    clip_pop(old);
+}
+
+/* The chosen game's cover, softly enlarged behind everything. */
+static void backdrop(uint32_t app, int strength)
+{
+    static uint32_t last;
+    static Uint32 since;
+    const struct cover *c = app ? covers_get(app) : NULL;
+    Uint32 now = SDL_GetTicks();
+    double k;
+    if (app != last) { last = app; since = now; }
+    k = (now - since) / 260.0;
+    if (k > 1) k = 1;
+    fill(0, 0, SW, SH, C_BG);
+    if (c && c->backdrop) copy_cover(c->backdrop, -60, -60, SW + 120, SH + 120, (int)(strength * k));
+    else if (app) fill(0, 0, SW, SH, with_alpha(app_color(app, 0), (int)(strength * k * 0.8)));
+    fill(0, 0, SW, SH, (SDL_Color){14, 20, 27, 150});
+    ramp(0, SH - 320, SW, 320, (SDL_Color){14, 20, 27, 235}, 1, 0);
+}
+
+/* The bar along the top: the menu button and the page's name on the left,
+ * the time, Wi-Fi and battery on the right, like a handheld's own menus. */
+static void top_bar(const char *title, int menu, const char *dl_name, const struct steam_download_view *dl)
+{
+    time_t t = time(NULL);
+    struct tm *tm = localtime(&t);
+    int x = 40, i;
+    ramp(0, 0, SW, 110, (SDL_Color){0, 0, 0, 150}, 1, 1);
+    if (menu) {
+        /* three lines: the menu, opened with - */
+        rrect(40, 22, 40, 34, 10, (SDL_Color){255, 255, 255, 26});
+        for (i = 0; i < 3; ++i) rrect(50, 29 + i * 8, 20, 4, 2, C_TEXT);
+        hit(H_MENU, 34, 16, 52, 46);
+        x = 96;
+    }
+    x += text(f_mid, x, 39 - TTF_FontHeight(f_mid) / 2, C_TEXT, AL_LEFT, 360, "%s", title);
+    if (!strcmp(title, "SteamNX")) text(f_tiny, x + 10, 33, C_FAINT, AL_LEFT, 0, "unofficial");
+    /* battery */
+    x = SW - 40 - 34;
+    if (sys.psm) {
+        int lvl = (int)sys.battery;
+        SDL_Color c = lvl <= 15 ? C_BAD : C_TEXT;
+        rrect(x, 30, 30, 17, 4, with_alpha(C_TEXT, 220));
+        rrect(x + 2, 32, 26, 13, 3, C_DARK);
+        rrect(x + 3, 33, 24 * (lvl > 100 ? 100 : lvl) / 100, 11, 2, c);
+        rrect(x + 31, 35, 3, 7, 1, with_alpha(C_TEXT, 220));
+        x -= 8 + text(f_small, x - 8, 38 - TTF_FontHeight(f_small) / 2, C_TEXT, AL_RIGHT, 0, "%d%%", lvl);
+        x -= 24;
+    }
+    /* Wi-Fi: three bars */
+    if (sys.nifm) {
+        for (i = 0; i < 3; ++i) {
+            int bh = 7 + i * 5;
+            rrect(x - 26 + i * 9, 46 - bh, 6, bh, 2, sys.online && sys.wifi > i ? C_TEXT : with_alpha(C_TEXT, 60));
+        }
+        x -= 44;
+    }
+    if (tm) text(f_mid, x, 38 - TTF_FontHeight(f_mid) / 2, C_TEXT, AL_RIGHT, 0, "%d:%02d %s",
+                 tm->tm_hour % 12 ? tm->tm_hour % 12 : 12, tm->tm_min, tm->tm_hour < 12 ? "AM" : "PM");
+    /* the running download, wherever you are */
+    if (dl->app_id && steam_download_active(dl->state)) {
+        int w = 340, bx = 470;
+        rrect(bx, 20, w, 40, 20, (SDL_Color){0, 0, 0, 150});
+        text(f_tiny, bx + 20, 26, C_TEXT, AL_LEFT, 250, "%s", dl_name[0] ? dl_name : "Downloading");
+        text(f_tiny, bx + w - 20, 26, C_ACCENT, AL_RIGHT, 0, "%d%%", pct(dl));
+        progress(bx + 20, 47, w - 40, 5, dl->total ? (double)dl->downloaded / dl->total : 0, C_ACCENT);
+    }
+}
+
+static int focus_pill(int id, int x, int y, const char *label, int focused, int primary)
+{
+    int w = text_width(f_bold, label) + 64, h = 56;
+    if (focused) {
+        double pulse = 0.5 + 0.5 * sin(SDL_GetTicks() / 230.0);
+        rrect(x - 8, y - 8, w + 16, h + 16, 36, with_alpha(C_ACCENT, 40 + (int)(50 * pulse)));
+        rrect(x - 4, y - 4, w + 8, h + 8, 32, primary == 2 ? C_WHITE : C_ACCENT);
+        rrect(x, y, w, h, 28, primary == 2 ? C_PLAY : C_WHITE);
+        text(f_bold, x + w / 2, y + h / 2 - TTF_FontHeight(f_bold) / 2, primary == 2 ? C_WHITE : C_DARK, AL_CENTER, 0, "%s", label);
+    } else {
+        rrect(x, y, w, h, 28, primary == 2 ? C_PLAY : primary ? with_alpha(C_ACCENT, 80) : (SDL_Color){255, 255, 255, 30});
+        text(f_bold, x + w / 2, y + h / 2 - TTF_FontHeight(f_bold) / 2, C_TEXT, AL_CENTER, 0, "%s", label);
+    }
+    hit(id, x, y, w, h);
+    return w;
+}
+
+static void list_row(int id, int x, int y, int w, const char *label, int focused, const char *tag, SDL_Color tag_color)
+{
+    int h = 54;
+    if (focused) {
+        rrect(x - 4, y - 4, w + 8, h + 8, 18, C_ACCENT);
+        rrect(x, y, w, h, 14, C_WHITE);
+    } else rrect(x, y, w, h, 14, (SDL_Color){255, 255, 255, 22});
+    text(f_mid, x + 22, y + h / 2 - TTF_FontHeight(f_mid) / 2, focused ? C_DARK : C_TEXT, AL_LEFT, w - 180, "%s", label);
+    if (tag && tag[0]) text(f_small, x + w - 22, y + h / 2 - TTF_FontHeight(f_small) / 2, focused ? C_DARK : tag_color, AL_RIGHT, 0, "%s", tag);
+    hit(id, x, y, w, h);
+}
+
+static int chip(int x, int y, const char *s, SDL_Color dot)
+{
+    int w = text_width(f_tiny, s) + 36;
+    rrect(x, y, w, 30, 15, (SDL_Color){255, 255, 255, 26});
+    rrect(x + 12, y + 11, 8, 8, 4, dot);
+    text(f_tiny, x + 26, y + 15 - TTF_FontHeight(f_tiny) / 2, C_TEXT, AL_LEFT, 0, "%s", s);
+    return w;
+}
+
+static void stat_col(int x, int y, const char *label, const char *value)
+{
+    text(f_tiny, x, y, C_DIM, AL_LEFT, 0, "%s", label);
+    text(f_big, x, y + 22, C_TEXT, AL_LEFT, 240, "%s", value);
+}
+
+static void note(int x, int *y, SDL_Color dot, int wrap, const char *s)
+{
+    rrect(x, *y + 8, 10, 10, 5, dot);
+    *y += text_wrap(f_small, x + 22, *y, C_TEXT, wrap - 22, "%s", s) + 8;
+}
+
+static void toggle(int x, int y, int on)
+{
+    rrect(x, y, 64, 34, 17, on ? C_ACCENT : (SDL_Color){255, 255, 255, 50});
+    rrect(on ? x + 34 : x + 4, y + 4, 26, 26, 13, C_WHITE);
+}
+
+/* A phone with a code on it, for the sign-in screen. Just a picture. */
+static void phone_picture(int x, int y)
+{
+    static const char *const pat[] = {"1110101", "1010010", "1110110", "0001011", "1101101", "0110100", "1011011"};
+    int i, j;
+    rrect(x, y, 200, 360, 30, (SDL_Color){255, 255, 255, 46});
+    rrect(x + 10, y + 16, 180, 328, 22, (SDL_Color){14, 16, 21, 255});
+    rrect(x + 75, y + 24, 50, 8, 4, (SDL_Color){255, 255, 255, 40});
+    rrect(x + 30, y + 110, 140, 140, 12, C_WHITE);
+    for (j = 0; j < 7; ++j)
+        for (i = 0; i < 7; ++i)
+            if (pat[j][i] == '1') fill(x + 44 + i * 16, y + 124 + j * 16, 16, 16, C_DARK);
+    rrect(x + 50, y + 280, 100, 34, 17, C_ACCENT);
+    text(f_tiny, x + 100, y + 297 - TTF_FontHeight(f_tiny) / 2, C_DARK, AL_CENTER, 0, "Approve");
+}
+
+static void toast_draw(const char *s)
+{
+    int w = text_width(f_small, s) + 56;
+    if (w > SW - 160) w = SW - 160;
+    shadow(SW / 2 - w / 2, SH - 140, w, 52, 26, 120);
+    rrect(SW / 2 - w / 2, SH - 140, w, 52, 26, (SDL_Color){44, 48, 58, 250});
+    text(f_small, SW / 2, SH - 114 - TTF_FontHeight(f_small) / 2, C_TEXT, AL_CENTER, w - 40, "%s", s);
+}
+
+
+/* ---------- recently played ----------
+ * The games started from this app, newest first, kept in a small text file
+ * of app numbers so the home screen can show them after a restart. */
+#define MAX_RECENT 12
+static uint32_t recent[MAX_RECENT];
+static size_t recent_n;
+
+static void recent_load(void)
+{
+    char line[32];
+    FILE *f = fopen(ROOT "/steam/recent.txt", "r");
+    recent_n = 0;
+    if (!f) return;
+    while (recent_n < MAX_RECENT && fgets(line, sizeof(line), f)) {
+        char *end;
+        unsigned long v = strtoul(line, &end, 10);
+        size_t k;
+        if (end == line || !v || v > 0xFFFFFFFFul) continue;
+        for (k = 0; k < recent_n && recent[k] != v; ++k) {}
+        if (k == recent_n) recent[recent_n++] = (uint32_t)v;
+    }
+    fclose(f);
+}
+
+static void recent_add(uint32_t app)
+{
+    FILE *f;
+    size_t k, j;
+    for (k = 0; k < recent_n && recent[k] != app; ++k) {}
+    if (k == recent_n && recent_n < MAX_RECENT) ++recent_n;
+    if (k >= recent_n) k = recent_n - 1;
+    for (j = k; j > 0; --j) recent[j] = recent[j - 1];
+    recent[0] = app;
+    mkdir(ROOT "/steam", 0777);
+    if (!(f = fopen(ROOT "/steam/recent.txt.tmp", "w"))) return;
+    for (k = 0; k < recent_n; ++k) fprintf(f, "%u\n", (unsigned)recent[k]);
+    if (fclose(f) == 0) { unlink(ROOT "/steam/recent.txt"); rename(ROOT "/steam/recent.txt.tmp", ROOT "/steam/recent.txt"); }
+    else unlink(ROOT "/steam/recent.txt.tmp");
+}
+
+/* "Dec 16" this year, "Dec 16, 2025" before. */
+static void news_date(long long when, char out[32])
+{
+    static const char *const mon[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    time_t t = (time_t)when, now = time(NULL);
+    struct tm a, b;
+    out[0] = 0;
+    if (when <= 0 || !localtime_r(&t, &a) || !localtime_r(&now, &b)) return;
+    if (a.tm_year == b.tm_year) snprintf(out, 32, "%s %d", mon[a.tm_mon % 12], a.tm_mday);
+    else snprintf(out, 32, "%s %d, %d", mon[a.tm_mon % 12], a.tm_mday, a.tm_year + 1900);
+}
+
+/* A news card: the game's cover, where it was posted, the headline and the date. */
+static void news_card(int id, const struct news_item *n, const char *game_name, int x, int y, int w, int h, int focused)
+{
+    struct steam_game g = {0};
+    char when[32];
+    SDL_Rect old;
+    g.app_id = n->app;
+    snprintf(g.name, sizeof(g.name), "%s", game_name);
+    if (focused) {
+        shadow(x, y, w, h, 16, 150);
+        rrect(x - 4, y - 4, w + 8, h + 8, 18, C_WHITE);
+    }
+    rrect(x, y, w, h, 14, focused ? (SDL_Color){44, 56, 70, 255} : C_PANEL);
+    tile(&g, x + 14, y + 14, (h - 28) * 2 / 3, h - 28, 0, NULL);
+    old = clip_push(x + 14 + (h - 28) * 2 / 3 + 16, y + 12, w - (h - 28) * 2 / 3 - 44, h - 52);
+    text(f_tiny, x + 30 + (h - 28) * 2 / 3, y + 14, C_ACCENT, AL_LEFT, w - (h - 28) * 2 / 3 - 46, "%s", game_name[0] ? game_name : n->label);
+    text_wrap(f_bold, x + 30 + (h - 28) * 2 / 3, y + 40, C_TEXT, w - (h - 28) * 2 / 3 - 46, "%s", n->title);
+    clip_pop(old);
+    news_date(n->date, when);
+    text(f_tiny, x + 30 + (h - 28) * 2 / 3, y + h - 34, C_FAINT, AL_LEFT, w - (h - 28) * 2 / 3 - 46, "%s%s%s", when, when[0] && n->label[0] ? "  \xC2\xB7  " : "", n->label);
+    hit(id, x, y, w, h);
+}
+
+/* The menu that slides in from the left, like a handheld's main menu. */
+enum menu_item { M_HOME, M_LIBRARY, M_NEWS, M_AUTORUN, M_UPDATE, M_LOGOUT, M_EXIT, M_COUNT };
+static void menu_icon(int k, int x, int y, SDL_Color c)
+{
+    switch (k) {
+    case M_HOME: /* a house */
+        rrect(x + 4, y + 11, 18, 13, 2, c);
+        { int i; for (i = 0; i < 9; ++i) fill(x + 13 - i, y + 2 + i, 2 * i + 1, 1, c); }
+        fill(x + 11, y + 17, 5, 7, (SDL_Color){30, 38, 48, 255});
+        break;
+    case M_LIBRARY: /* a grid of games */
+        rrect(x + 2, y + 2, 10, 10, 2, c); rrect(x + 15, y + 2, 10, 10, 2, c);
+        rrect(x + 2, y + 15, 10, 10, 2, c); rrect(x + 15, y + 15, 10, 10, 2, c);
+        break;
+    case M_NEWS: /* a page of text */
+        rrect(x + 3, y + 2, 21, 23, 3, c);
+        fill(x + 7, y + 7, 13, 2, (SDL_Color){30, 38, 48, 255}); fill(x + 7, y + 12, 13, 2, (SDL_Color){30, 38, 48, 255});
+        fill(x + 7, y + 17, 9, 2, (SDL_Color){30, 38, 48, 255});
+        break;
+    case M_AUTORUN: /* a play triangle in a box */
+        rrect(x + 2, y + 2, 23, 23, 5, c);
+        { int i; for (i = 0; i < 6; ++i) fill(x + 10 + i, y + 8 + i / 2, 1, 11 - i, (SDL_Color){30, 38, 48, 255}); }
+        break;
+    case M_UPDATE: /* an arrow down onto a line */
+        fill(x + 12, y + 2, 4, 13, c);
+        { int i; for (i = 0; i < 7; ++i) fill(x + 7 + i, y + 12 + i, 14 - 2 * i, 1, c); }
+        rrect(x + 3, y + 21, 22, 4, 2, c);
+        break;
+    case M_LOGOUT: /* a person */
+        rrect(x + 9, y + 2, 10, 10, 5, c);
+        rrect(x + 4, y + 14, 20, 11, 5, c);
+        break;
+    default: /* a power symbol */
+        rrect(x + 3, y + 4, 21, 21, 10, c);
+        rrect(x + 7, y + 8, 13, 13, 6, (SDL_Color){30, 38, 48, 255});
+        fill(x + 12, y + 1, 3, 13, c);
+        break;
+    }
+}
+
+static void menu_draw(float open, int sel)
+{
+    static const char *const label[] = {"Home", "Library", "What's new", "Autorun", "Update SteamNX", "Log out", "Exit"};
+    int w = 380, x = (int)(-w + w * open), k;
+    hit(H_MENU_CLOSE, 0, 0, SW, SH); /* a tap beside the menu closes it */
+    fill(0, 0, SW, SH, (SDL_Color){0, 0, 0, (Uint8)(150 * open)});
+    fill(x, 0, w, SH, (SDL_Color){24, 31, 40, 252});
+    fill(x + w - 1, 0, 1, SH, (SDL_Color){255, 255, 255, 24});
+    text(f_big, x + 36, 34, C_TEXT, AL_LEFT, 0, "SteamNX");
+    text(f_tiny, x + 36, 76, C_FAINT, AL_LEFT, 0, "Version " STEAMNX_VERSION " by Modforge, unofficial");
+    for (k = 0; k < M_COUNT; ++k) {
+        int y = 126 + k * 64 + (k >= M_LOGOUT ? 24 : 0);
+        SDL_Color c = k == sel ? C_DARK : C_TEXT;
+        if (k == M_LOGOUT) fill(x + 30, y - 16, w - 60, 1, (SDL_Color){255, 255, 255, 24});
+        if (k == sel) rrect(x + 18, y, w - 36, 52, 12, C_WHITE);
+        menu_icon(k, x + 36, y + 12, k == sel ? C_DARK : C_DIM);
+        text(f_mid, x + 84, y + 26 - TTF_FontHeight(f_mid) / 2, c, AL_LEFT, w - 120, "%s", label[k]);
+        hit(H_MENU_ITEM + k, x + 18, y, w - 36, 52);
+    }
+}
+
+/* One post in a game's updates and news: where and when, the headline, and
+ * the start of the text. */
+static void post_row(int id, const struct news_item *n, int x, int y, int w, int h, int focused)
+{
+    char when[32], snip[300];
+    size_t i, k = 0;
+    SDL_Rect old;
+    for (i = 0; n->text[i] && k < sizeof(snip) - 4; ++i) snip[k++] = n->text[i] == '\n' ? ' ' : n->text[i];
+    if (n->text[i]) {
+        while (k && ((unsigned char)snip[k - 1] & 0xC0) == 0x80) --k; /* not in the middle of a letter */
+        if (k && ((unsigned char)snip[k - 1] & 0xC0) == 0xC0) --k;
+        memcpy(snip + k, "\xE2\x80\xA6", 3);
+        k += 3;
+    }
+    snip[k] = 0;
+    if (focused) {
+        shadow(x, y, w, h, 16, 150);
+        rrect(x - 4, y - 4, w + 8, h + 8, 18, C_WHITE);
+    }
+    rrect(x, y, w, h, 14, focused ? (SDL_Color){44, 56, 70, 255} : C_PANEL);
+    news_date(n->date, when);
+    text(f_tiny, x + 24, y + 16, C_ACCENT, AL_LEFT, w / 2, "%s", n->label[0] ? n->label : "News");
+    text(f_tiny, x + w - 24, y + 16, C_FAINT, AL_RIGHT, 0, "%s", when);
+    text(f_bold, x + 24, y + 40, C_TEXT, AL_LEFT, w - 48, "%s", n->title);
+    old = clip_push(x + 24, y + 74, w - 48, h - 86);
+    text_wrap(f_small, x + 24, y + 74, C_DIM, w - 48, "%s", snip[0] ? snip : "This post has only pictures or video, which aren't shown here.");
+    clip_pop(old);
+    hit(id, x, y, w, h);
+}
+
+/* The "Library" card at the end of the home shelf. */
+static void library_card(int x, int y, int w, int h, size_t count)
+{
+    rrect(x, y, w, h, w / 11, (SDL_Color){30, 38, 48, 255});
+    menu_icon(M_LIBRARY, x + w / 2 - 14, y + h / 2 - 50, C_TEXT);
+    text(f_bold, x + w / 2, y + h / 2 - 4, C_TEXT, AL_CENTER, w - 20, "Library");
+    text(f_tiny, x + w / 2, y + h / 2 + 28, C_DIM, AL_CENTER, w - 20, "%zu games", count);
+}
+
+/* The home shelf: the games last started from this app, or, before any,
+ * the installed games and then the rest. Rebuilt every frame because it
+ * points into the library, which moves when Steam's copy changes. */
+static const struct steam_game *shelf[MAX_RECENT];
+static size_t shelf_n;
+static int shelf_recent;
+static void shelf_build(void)
+{
+    size_t i;
+    shelf_n = 0;
+    for (i = 0; i < recent_n && shelf_n < MAX_RECENT; ++i) {
+        const struct steam_game *g = find_game(recent[i]);
+        if (g) shelf[shelf_n++] = g;
+    }
+    shelf_recent = shelf_n > 0;
+    if (shelf_n) return;
+    for (i = 0; i < lib_n && shelf_n < MAX_RECENT; ++i)
+        if (lib[i].installed == 1) shelf[shelf_n++] = lib + i;
+    for (i = 0; i < lib_n && shelf_n < MAX_RECENT; ++i)
+        if (lib[i].installed != 1) shelf[shelf_n++] = lib + i;
+}
+
+/* News for a few games, merged and newest first. */
+#define FEED_MAX 24
+static struct news_item feed[FEED_MAX];
+static size_t feed_n;
+static enum news_state feed_state;
+static void feed_build(const uint32_t *apps, size_t n)
+{
+    static struct news_item tmp[NEWS_MAX_ITEMS];
+    size_t i, k, m, loading = 0, ready = 0;
+    feed_n = 0;
+    for (i = 0; i < n; ++i) {
+        enum news_state st = news_get(apps[i], tmp, NEWS_MAX_ITEMS, &m);
+        if (st == NEWS_READY) ++ready;
+        else if (st != NEWS_FAILED) ++loading;
+        for (k = 0; k < m && k < NEWS_MAX_ITEMS; ++k) {
+            size_t pos = 0, last;
+            while (pos < feed_n && feed[pos].date >= tmp[k].date) ++pos;
+            if (pos >= FEED_MAX) continue;
+            last = feed_n < FEED_MAX ? feed_n : FEED_MAX - 1;
+            memmove(feed + pos + 1, feed + pos, (last - pos) * sizeof(*feed));
+            feed[pos] = tmp[k];
+            if (feed_n < FEED_MAX) ++feed_n;
+        }
+    }
+    feed_state = !n ? NEWS_NONE : loading ? NEWS_LOADING : ready ? NEWS_READY : NEWS_FAILED;
+}
+
+#define SHELF_W 136
+#define SHELF_H 204
+#define SHELF_BIG_W 180
+#define SHELF_BIG_H 270
+#define SHELF_GAP 20
+#define SHELF_BOTTOM 386
+#define CARD_W 366
+#define CARD_H 122
+#define CARD_Y 520
+#define POSTS_Y 646
+#define POST_H 146
+#define POST_PITCH 160
+
+/* ---------- app ---------- */
+enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE };
+enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL };
+enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS };
+static const char *const act_label[] = {"Play", "Install", "Resume download", "Pause", "Resume", "Start over",
+                                        "Delete download", "Properties", "Verify and update", "Uninstall", "News"};
+
+int main(int argc, char **argv)
+{
+    static const SocketInitConfig net = {
+        .tcp_tx_buf_size = 64 * 1024, .tcp_rx_buf_size = 64 * 1024,
+        .tcp_tx_buf_max_size = 4 * 1024 * 1024, .tcp_rx_buf_max_size = 4 * 1024 * 1024,
+        .udp_tx_buf_size = 0x2400, .udp_rx_buf_size = 0xA500,
+        .sb_efficiency = 8, .num_bsd_sessions = 6, .bsd_service_type = BsdServiceType_Auto,
+    };
+    static const u64 hint_buttons[] = {HidNpadButton_A, HidNpadButton_B, HidNpadButton_X, HidNpadButton_Y, HidNpadButton_Plus,
+                                       HidNpadButton_Minus, HidNpadButton_L, HidNpadButton_R, HidNpadButton_ZR};
+    static const u64 dirs = HidNpadButton_AnyUp | HidNpadButton_AnyDown | HidNpadButton_AnyLeft | HidNpadButton_AnyRight;
+    PlFontData font;
+    SDL_Window *win;
+    PadState pad;
+    struct steam_provider *p;
+    enum screen screen = S_SIGNIN, back = S_LIBRARY, ar_back = S_SIGNIN, up_back = S_HOME;
+    int up_sel = 0, up_told = 0;
+    enum confirm confirm = C_NONE;
+    int remember = 1, saved = 0, quit = 0, ar_shown = 0, ar_told = 0, ar_sel = 0, ar_done_seen = 0, tab = -1, dlg_sel = 1, act_sel = 0, act_sig = -1, finger = 0;
+    size_t sel[2] = {0, 0}, prop_sel = 0, exe_sel = 0, perf_sel = 0, i;
+    /* The performance screen's view of the game's files, read when it opens. */
+    int perf_preset = 0, perf_dxvk = 0, perf_arch = 0, perf_loaded = 0;
+    uint32_t sel_app[2] = {0, 0}, named_app = 0;
+    float scroll[2] = {0, 0}, scroll_to[2] = {0, 0}, pop = 1, fx = 0, fy = 0;
+    char search[64] = "", toast[512] = "", launch_exe[512] = "", dl_name[128] = "";
+    Uint32 toast_until = 0, repeat_at = 0, finger_at = 0;
+    struct { uint32_t app; Uint32 at, args_at; int dl_state, installed, partial, steamapi, runtime; uint64_t size, freeb; char dir[512], exe[512], args[256]; } info = {0};
+    struct steam_game game = {0};
+    enum screen game_back = S_LIBRARY, news_back = S_HOME, article_back = S_HOME;
+    int menu_open = 0, menu_sel = 0, home_row = 0, card_sel = 0, news_sel = 0, art_h = 0, feed_valid = 0;
+    size_t home_sel = 0;
+    float menu_anim = 0, home_scroll = 0, home_scroll_to = 0, card_scroll = 0, card_scroll_to = 0;
+    float news_scroll = 0, news_scroll_to = 0, art_scroll = 0, art_scroll_to = 0, game_scroll = 0, game_scroll_to = 0;
+    int game_row = 0, game_post = 0;
+    uint32_t news_app = 0, feed_key = 0;
+    unsigned feed_gen = 0;
+    static struct news_item article;
+    int log_st = -1, log_lv = -1, log_scan = -1, log_save = -1, log_screen = -1, log_ar = -1, log_su = -1;
+    unsigned log_err = 0, log_lverr = 0;
+    size_t log_count = (size_t)-1;
+    (void)argc;
+
+    mkdir("sdmc:/switch", 0777);
+    mkdir("sdmc:/switch/SteamNX", 0777);
+    steplog_start("sdmc:/switch/SteamNX"); /* log.txt: steps only, no sign-in details */
+    steplog("SteamNX %s starting, applet type %d", STEAMNX_VERSION, (int)appletGetAppletType());
+    if (R_FAILED(socketInitialize(&net))) { steplog("network: big buffers refused, using defaults"); socketInitializeDefault(); }
+    plInitialize(PlServiceType_User);
+    sys.psm = R_SUCCEEDED(psmInitialize());
+    sys.nifm = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    padInitializeDefault(&pad);
+    steplog("services: psm %d nifm %d", sys.psm, sys.nifm);
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) || TTF_Init()) { steplog("SDL start failed"); return 1; }
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    win = SDL_CreateWindow("SteamNX", 0, 0, SW, SH, 0);
+    ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC) : NULL;
+    if (!ren || R_FAILED(plGetSharedFontByType(&font, PlSharedFontType_Standard))) { steplog("window or font failed"); return 1; }
+    if (!ui_init(ren, font.address, (int)font.size)) { steplog("ui start failed"); return 1; }
+    steplog("screen ready");
+
+    mkdir("sdmc:/switch", 0777);
+    mkdir(ROOT, 0777);
+    covers_start(ROOT); /* without it, games show as named cards */
+    news_start(); /* without it, news just shows as unavailable */
+    recent_load();
+    autorun_setup_start(ROOT); /* finishes or undoes a cut-off install, then looks for updates */
+    self_update_start(argc > 0 ? argv[0] : NULL); /* looks on GitHub for a newer SteamNX */
+    p = steam_provider_create();
+    if (!p) { steplog("steam start failed"); return 1; }
+    steam_provider_set_root(p, ROOT); /* resumes a saved sign-in by itself */
+    steplog("main loop starting");
+
+    while (!quit && appletMainLoop()) {
+        struct steam_status_view st;
+        struct steam_download_view dl;
+        struct steam_session_view vault;
+        struct steam_library_view lv;
+        struct autorun_view ar;
+        struct self_update_view su;
+        SDL_Event ev;
+        uint32_t want[48];
+        char want_icon[48][41];
+        size_t nwant = 0;
+        int tap = -1;
+        u64 down, held;
+        Uint32 now = SDL_GetTicks();
+        ++frame_no;
+        hits_begin();
+        covers_frame();
+#define WANT(g)                                                                       \
+    do {                                                                              \
+        if (nwant < 48) {                                                             \
+            want[nwant] = (g)->app_id;                                                \
+            snprintf(want_icon[nwant++], sizeof(want_icon[0]), "%s", (g)->icon_hash); \
+        }                                                                             \
+    } while (0)
+
+        /* touch: a short tap on something drawn last frame */
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) quit = 1;
+            else if (ev.type == SDL_FINGERDOWN) { finger = 1; fx = ev.tfinger.x * SW; fy = ev.tfinger.y * SH; finger_at = now; }
+            else if (ev.type == SDL_FINGERUP && finger) {
+                finger = 0;
+                if (now - finger_at < 600 && fabsf(ev.tfinger.x * SW - fx) < 40 && fabsf(ev.tfinger.y * SH - fy) < 40)
+                    tap = hit_test((int)fx, (int)fy);
+            }
+        }
+        padUpdate(&pad);
+        down = padGetButtonsDown(&pad);
+        held = padGetButtons(&pad);
+        if (tap >= 601 && tap <= 609) { down |= hint_buttons[tap - 601]; tap = -1; }
+        /* holding a direction repeats it */
+        if (held & dirs) {
+            if (down & dirs) repeat_at = now + 380;
+            else if ((Sint32)(now - repeat_at) >= 0) { down |= held & dirs; repeat_at = now + 80; }
+        }
+        steam_provider_status(p, &st);
+        steam_provider_download_status(p, &dl);
+        steam_provider_session_status(p, &vault);
+        steam_provider_library_status(p, &lv);
+        sys_poll(now);
+        autorun_setup_status(&ar);
+        self_update_status(&su);
+        /* Only changes go in the log, as plain numbers. */
+        if ((int)st.state != log_st || st.error != log_err) { log_st = (int)st.state; log_err = st.error; steplog("main: steam state %d error %u stage %u", log_st, st.error, st.failed_stage); }
+        if ((int)lv.state != log_lv || lv.count != log_count || lv.error != log_lverr) { log_lv = (int)lv.state; log_count = lv.count; log_lverr = lv.error; steplog("main: library state %d count %u error %u", log_lv, (unsigned)lv.count, lv.error); }
+        if (lv.license_scanning != log_scan) { log_scan = lv.license_scanning; steplog("main: license scan %s", log_scan ? "running" : "stopped"); }
+        if (vault.saving != log_save) { log_save = vault.saving; steplog("main: sign-in save %s, error %u", log_save ? "running" : "idle", vault.error); }
+        if ((int)ar.job != log_ar) { log_ar = (int)ar.job; steplog("main: autorun job %d", log_ar); }
+        if ((int)su.job != log_su) { log_su = (int)su.job; steplog("main: update job %d", log_su); }
+        if (steam_provider_restart_poll(p) < 0) { snprintf(toast, sizeof(toast), "Couldn't start the download again."); toast_until = now + 5000; }
+
+        if (st.state == STEAM_ONLINE) {
+            /* "Stay signed in": saved once per sign-in, encrypted to this console. */
+            if (!saved && remember && !vault.automatic && !vault.saving && steam_provider_save_automatic_session(p)) saved = 1;
+            if (screen == S_SIGNIN) screen = S_HOME;
+            if (library_sync(p, &lv, search)) {
+                int t;
+                for (t = 0; t < 2; ++t) {
+                    size_t k;
+                    for (k = 0; k < tab_n[t]; ++k)
+                        if (lib[tab_list[t][k]].app_id == sel_app[t]) { sel[t] = k; break; }
+                    if (k == tab_n[t] && sel[t] >= tab_n[t]) sel[t] = tab_n[t] ? tab_n[t] - 1 : 0;
+                }
+                named_app = 0;
+            }
+            if (tab < 0 && lv.state == STEAM_LIBRARY_READY) tab = tab_n[0] ? 0 : 1;
+        } else if (screen != S_CONFIRM && screen != S_AUTORUN && screen != S_UPDATE) {
+            screen = S_SIGNIN;
+            saved = 0;
+            lib_ok = 0;
+            tab = -1;
+        }
+        /* Autorun: offered once at start when it isn't on the card; an update
+         * is mentioned once. Nothing is downloaded until the user chooses. */
+        if (!ar_shown && !ar.present && screen != S_CONFIRM) { ar_back = screen; screen = S_AUTORUN; ar_sel = 0; }
+        ar_shown = 1;
+        if (!ar_told && ar.checked && ar.update && (screen == S_LIBRARY || screen == S_HOME)) {
+            snprintf(toast, sizeof(toast), "Autorun %s is out. Press X to update.", ar.latest);
+            toast_until = now + 6000;
+            ar_told = 1;
+        }
+        if (ar.installed_now && !ar_done_seen && screen != S_AUTORUN) {
+            snprintf(toast, sizeof(toast), "Autorun %s is installed.", ar.installed);
+            toast_until = now + 5000;
+        }
+        if (ar.installed_now) ar_done_seen = 1;
+        /* A newer SteamNX is mentioned once; nothing is downloaded until chosen. */
+        if (!up_told && su.checked && su.newer && (screen == S_LIBRARY || screen == S_HOME) && (Sint32)(toast_until - now) <= 0) {
+            snprintf(toast, sizeof(toast), "SteamNX %s is out. Open the menu (-) and choose Update SteamNX.", su.latest);
+            toast_until = now + 6000;
+            up_told = 1;
+        }
+        /* The name of the game being downloaded, for the bar at the top. */
+        if (dl.app_id && dl.app_id != named_app && lib_ok) {
+            const struct steam_game *g = find_game(dl.app_id);
+            dl_name[0] = 0;
+            if (g) snprintf(dl_name, sizeof(dl_name), "%s", g->name);
+            named_app = dl.app_id;
+        }
+
+        /* The home shelf, and the news wanted: the games on the shelf, plus
+         * the one whose news is open. */
+        shelf_n = 0;
+        if (st.state == STEAM_ONLINE && lib_ok) shelf_build();
+        {
+            uint32_t wl[9], fa[8], key = 2166136261u;
+            size_t wn = 0, fn = 0, k;
+            uint32_t only = screen == S_GAME ? game.app_id : (screen == S_NEWS || screen == S_ARTICLE) ? news_app : 0;
+            int one = only != 0;
+            if (one) wl[wn++] = fa[fn++] = only;
+            for (k = 0; k < shelf_n && wn < 9; ++k)
+                if (!(one && shelf[k]->app_id == only)) wl[wn++] = shelf[k]->app_id;
+            if (!one)
+                for (k = 0; k < shelf_n && fn < 8; ++k) fa[fn++] = shelf[k]->app_id;
+            news_want(st.state == STEAM_ONLINE ? wl : NULL, st.state == STEAM_ONLINE ? wn : 0);
+            for (k = 0; k < fn; ++k) key = (key ^ fa[k]) * 16777619u;
+            key = (key ^ (uint32_t)fn) * 16777619u;
+            if (!feed_valid || key != feed_key || news_generation() != feed_gen) {
+                feed_valid = 1;
+                feed_key = key;
+                feed_gen = news_generation();
+                feed_build(fa, fn);
+            }
+        }
+        /* The side menu, opened with - or the button at the top left. While
+         * it's open, the screen under it gets no input. */
+        if (screen != S_HOME && screen != S_LIBRARY && screen != S_NEWS && screen != S_ARTICLE && screen != S_GAME) menu_open = 0;
+        else if (!menu_open && ((down & HidNpadButton_Minus) || tap == H_MENU)) {
+            menu_open = 1;
+            menu_sel = screen == S_LIBRARY ? M_LIBRARY : (screen == S_NEWS || screen == S_ARTICLE) ? M_NEWS : M_HOME;
+            down = 0;
+            tap = -1;
+        } else if (menu_open) {
+            u64 md = down;
+            int mt = tap;
+            down = 0;
+            tap = -1;
+            if (mt >= H_MENU_ITEM && mt < H_MENU_ITEM + M_COUNT) { menu_sel = mt - H_MENU_ITEM; md |= HidNpadButton_A; }
+            if (mt == H_MENU_CLOSE || (md & (HidNpadButton_B | HidNpadButton_Minus))) menu_open = 0;
+            else {
+                if ((md & HidNpadButton_AnyUp) && menu_sel > 0) --menu_sel;
+                if ((md & HidNpadButton_AnyDown) && menu_sel + 1 < M_COUNT) ++menu_sel;
+                if (md & HidNpadButton_A) {
+                    menu_open = 0;
+                    switch (menu_sel) {
+                    case M_HOME: screen = S_HOME; break;
+                    case M_LIBRARY: screen = S_LIBRARY; break;
+                    case M_NEWS:
+                        news_back = screen == S_NEWS || screen == S_ARTICLE ? S_HOME : screen;
+                        news_app = 0; news_sel = 0; news_scroll = news_scroll_to = 0;
+                        screen = S_NEWS;
+                        break;
+                    case M_AUTORUN: ar_back = screen; screen = S_AUTORUN; ar_sel = 0; break;
+                    case M_UPDATE: up_back = screen; screen = S_UPDATE; up_sel = 0; break;
+                    case M_LOGOUT: confirm = C_LOGOUT; back = screen; screen = S_CONFIRM; dlg_sel = 0; break;
+                    default:
+                        if (dl.app_id && steam_download_active(dl.state)) { confirm = C_EXIT_DL; back = screen; screen = S_CONFIRM; dlg_sel = 0; }
+                        else quit = 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (screen == S_SIGNIN) {
+            char challenge[512];
+            fill(0, 0, SW, SH, C_BG);
+            ramp(0, 0, SW, 420, with_alpha(C_ACCENT, 26), 1, 1);
+            ramp(0, SH - 300, SW, 300, (SDL_Color){120, 90, 240, 22}, 1, 0);
+            top_bar("SteamNX", 0, "", &dl);
+            shadow(120, 104, 1040, 500, 28, 140);
+            rrect(120, 104, 1040, 500, 28, (SDL_Color){24, 27, 34, 240});
+            steam_provider_challenge(p, challenge);
+            switch (st.state) {
+            case STEAM_OFFLINE: {
+                text(f_title, 180, 150, C_TEXT, AL_LEFT, 0, "Sign in to Steam");
+                text_wrap(f_mid, 180, 212, C_DIM, 560, "Use the Steam app on your phone to approve. No password is typed or stored on this Switch.");
+                text(f_mid, 180, 318, C_TEXT, AL_LEFT, 0, "Stay signed in on this Switch");
+                toggle(640, 314, remember);
+                hit(H_TOGGLE, 170, 304, 550, 54);
+                text_wrap(f_tiny, 180, 362, C_FAINT, 540,
+                          "If on, the sign-in is saved in sdmc:/switch/wine/steam-session.vault, encrypted with this Switch's own key. "
+                          "The SD card alone can't unlock it elsewhere, but other homebrew on this Switch could read it. Log out deletes it.");
+                focus_pill(H_SIGNIN, 180, 490, "Sign in with QR code", 1, 1);
+                phone_picture(840, 160);
+                {
+                    static const char *const h[] = {"X", "Stay signed in", "-", "Autorun", "+", "Exit", "A", "Sign in"};
+                    hint_bar(h, 4);
+                }
+                if (tap == H_SIGNIN) down |= HidNpadButton_A;
+                if (tap == H_TOGGLE) down |= HidNpadButton_X;
+                if (down & HidNpadButton_A) steam_provider_login_qr(p);
+                if (down & HidNpadButton_X) remember = !remember;
+                if (down & HidNpadButton_Minus) { ar_back = S_SIGNIN; screen = S_AUTORUN; ar_sel = 0; }
+                break;
+            }
+            case STEAM_CONFIRM_DEVICE:
+            case STEAM_NEED_GUARD: {
+                int y = 220, k;
+                static const char *const steps[] = {"Open the Steam app and tap the shield (Steam Guard).",
+                                                    "Tap \"Scan a QR code\".", "Point it at this screen and approve."};
+                if (challenge[0]) draw_qr(challenge, 170, 144, 420);
+                else { rrect(170, 144, 420, 420, 18, (SDL_Color){255, 255, 255, 20}); spinner(380, 354, 30); }
+                text(f_title, 640, 150, C_TEXT, AL_LEFT, 500, "Scan the code");
+                for (k = 0; k < 3; ++k) {
+                    rrect(640, y, 36, 36, 18, C_ACCENT);
+                    text(f_bold, 658, y + 18 - TTF_FontHeight(f_bold) / 2, C_DARK, AL_CENTER, 0, "%d", k + 1);
+                    int th = text_wrap(f_mid, 692, y + 4, C_TEXT, 440, "%s", steps[k]);
+                    y += th + 30 > 64 ? th + 30 : 64;
+                }
+                if (st.state == STEAM_NEED_GUARD) text_wrap(f_small, 640, y + 4, C_WARN, 480, "Steam also wants a Steam Guard code. Press Y to type it.");
+                if (st.error == 1065 || st.error == 1088) text_wrap(f_small, 640, y + 60, C_BAD, 480, "%s", sign_in_error(st.error));
+                text_wrap(f_tiny, 640, 520, C_FAINT, 480, "Keep this screen open until your phone says you're signed in. The code changes every so often.");
+                if (st.state == STEAM_NEED_GUARD) {
+                    static const char *const h[] = {"Y", "Steam Guard code", "B", "Cancel"};
+                    hint_bar(h, 2);
+                } else {
+                    static const char *const h[] = {"B", "Cancel"};
+                    hint_bar(h, 1);
+                }
+                if ((down & HidNpadButton_Y) && st.state == STEAM_NEED_GUARD) {
+                    char code[16] = "";
+                    if (keyboard("Steam Guard code", NULL, code, sizeof(code)) && code[0]) steam_provider_guard(p, code);
+                    memset(code, 0, sizeof(code));
+                }
+                if (down & HidNpadButton_B) steam_provider_logout(p);
+                break;
+            }
+            case STEAM_ERROR:
+                rrect(180, 160, 64, 64, 32, C_BAD);
+                text(f_title, 212, 192 - TTF_FontHeight(f_title) / 2, C_WHITE, AL_CENTER, 0, "!");
+                text(f_title, 270, 168, C_TEXT, AL_LEFT, 0, "Couldn't sign in");
+                text_wrap(f_mid, 180, 260, C_TEXT, 900, "%s", sign_in_error(st.error));
+                text(f_small, 180, 340, C_FAINT, AL_LEFT, 0, "Error %u", st.error);
+                focus_pill(H_SIGNIN, 180, 490, "Try a new QR code", 1, 1);
+                if (vault.automatic) {
+                    static const char *const h[] = {"Y", "Retry saved sign-in", "+", "Exit", "A", "New QR code"};
+                    hint_bar(h, 3);
+                } else {
+                    static const char *const h[] = {"+", "Exit", "A", "New QR code"};
+                    hint_bar(h, 2);
+                }
+                if (tap == H_SIGNIN) down |= HidNpadButton_A;
+                if (down & HidNpadButton_A) steam_provider_login_qr(p);
+                if ((down & HidNpadButton_Y) && vault.automatic) steam_provider_resume_session(p);
+                break;
+            default: {
+                static const char *const h[] = {"+", "Exit"};
+                spinner(SW / 2, 300, 34);
+                text(f_big, SW / 2, 372, C_TEXT, AL_CENTER, 0, "%s", st.state == STEAM_CONNECTING ? "Connecting to Steam" :
+                                                               st.state == STEAM_LOGGING_ON ? "Signing in to your account" : "Checking with Steam");
+                hint_bar(h, 1);
+                break;
+            }
+            }
+            if (down & HidNpadButton_Plus) quit = 1;
+        } else if (screen == S_LIBRARY) {
+            int t = tab < 0 ? 0 : tab, x, k;
+            size_t n = tab_n[t], *list = tab_list[t], r0, end;
+            const struct steam_game *cur = n ? lib + list[sel[t] < n ? sel[t] : n - 1] : NULL;
+            if (sel[t] >= n) sel[t] = n ? n - 1 : 0;
+            backdrop(cur ? cur->app_id : 0, 200);
+            top_bar("Library", 1, dl_name, &dl);
+            /* tabs */
+            x = 40;
+            x += button_glyph(x, 91, "L") + 12;
+            hit(607, 40, 86, 30, 40);
+            for (k = 0; k < 2; ++k) {
+                const char *label = k ? "Not installed" : "Installed";
+                char count[16];
+                int w;
+                snprintf(count, sizeof(count), "%zu", tab_n[k]);
+                w = text_width(f_bold, label) + text_width(f_small, count) + 52;
+                text(f_bold, x + 20, 106 - TTF_FontHeight(f_bold) / 2, k == t ? C_TEXT : C_DIM, AL_LEFT, 0, "%s", label);
+                text(f_small, x + w - 20, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "%s", count);
+                if (k == t) rrect(x + 16, 124, w - 32, 4, 2, C_ACCENT);
+                hit(H_TAB + k, x, 86, w, 40);
+                x += w + 10;
+            }
+            button_glyph(x + 2, 91, "R");
+            hit(608, x, 86, 34, 40);
+            if (search[0]) {
+                int w = text_width(f_small, search) + 150;
+                rrect(SW - 40 - w, 86, w, 40, 20, (SDL_Color){255, 255, 255, 26});
+                text(f_small, SW - 40 - w + 20, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_LEFT, 0, "Search:");
+                text(f_small, SW - 60, 106 - TTF_FontHeight(f_small) / 2, C_TEXT, AL_RIGHT, w - 110, "%s", search);
+            } else if (lv.state == STEAM_LIBRARY_LOADING && lib_n) {
+                text(f_small, SW - 40, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "Updating...");
+            } else if (lv.license_scanning && lib_n) {
+                text(f_small, SW - 40, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "Finding every game you own...");
+            } else if (lv.state == STEAM_LIBRARY_READY && lv.license_error && lib_n) {
+                text(f_small, SW - 40, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "Some games may be missing (%u). ZR to retry", lv.license_error);
+            } else if (lv.state == STEAM_LIBRARY_READY && lv.license_unchecked && lib_n) {
+                text(f_small, SW - 40, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "%u apps not checked yet. ZR to retry", lv.license_unchecked);
+            }
+            /* the grid */
+            if (!lib_n && lv.state != STEAM_LIBRARY_FAILED && lv.state != STEAM_LIBRARY_READY) {
+                spinner(SW / 2, 340, 30);
+                text(f_mid, SW / 2, 400, C_TEXT, AL_CENTER, 0, "Loading your games");
+            } else if (lv.state == STEAM_LIBRARY_FAILED && !lib_n) {
+                text(f_big, SW / 2, 320, C_BAD, AL_CENTER, 0, "Couldn't load your library");
+                text(f_mid, SW / 2, 370, C_DIM, AL_CENTER, 0, "Error %u. Press ZR to try again.", lv.error);
+            } else if (!n) {
+                text(f_big, SW / 2, 320, C_TEXT, AL_CENTER, 0, "%s", search[0] ? "No games match your search" : t == 0 ? "No installed games yet" : "Every game you own is installed");
+                text(f_mid, SW / 2, 370, C_DIM, AL_CENTER, 0, "%s", search[0] ? "Press B to clear the search." : t == 0 ? "Press R to see the games you can install." : "Press L to see them.");
+            } else {
+                size_t s = sel[t];
+                int row = (int)(s / COLS);
+                float ry = (float)(row * PITCH), target = scroll_to[t];
+                SDL_Rect old;
+                int sx = 0, sy = 0, sw = 0, shh = 0;
+                if (ry < target) target = ry;
+                if (FIRST_ROW + ry + TILE_H - target > VIEW_BOTTOM - 4) target = FIRST_ROW + ry + TILE_H - (VIEW_BOTTOM - 4);
+                scroll_to[t] = target;
+                scroll[t] += (target - scroll[t]) * 0.28f;
+                if (fabsf(target - scroll[t]) < 0.5f) scroll[t] = target;
+                pop += (1 - pop) * 0.25f;
+                WANT(lib + list[s]);
+                old = clip_push(0, VIEW_TOP, SW, VIEW_BOTTOM - VIEW_TOP);
+                r0 = scroll[t] > PITCH ? (size_t)(scroll[t] / PITCH) - 1 : 0;
+                end = (r0 + 4) * COLS;
+                if (end > n) end = n;
+                for (i = r0 * COLS; i < end; ++i) {
+                    const struct steam_game *g = lib + list[i];
+                    int tx = GRID_X + (int)(i % COLS) * (TILE_W + GAP_X);
+                    int ty = FIRST_ROW + (int)(i / COLS) * PITCH - (int)scroll[t];
+                    if (ty + TILE_H < VIEW_TOP || ty > VIEW_BOTTOM) continue;
+                    WANT(g);
+                    hit(H_TILE + (int)i, tx, ty < VIEW_TOP ? VIEW_TOP : ty, TILE_W, TILE_H);
+                    if (i == s) {
+                        float k2 = 1 + 0.07f * pop;
+                        sw = (int)(TILE_W * k2); shh = (int)(TILE_H * k2);
+                        sx = tx - (sw - TILE_W) / 2; sy = ty - (shh - TILE_H) / 2;
+                        continue;
+                    }
+                    tile(g, tx, ty, TILE_W, TILE_H, 1, &dl);
+                }
+                /* a row ahead, so scrolling doesn't wait */
+                for (i = end; i < n && i < end + COLS; ++i) WANT(lib + list[i]);
+                if (sw) {
+                    double pulse = 0.5 + 0.5 * sin(now / 230.0);
+                    const struct steam_game *g = lib + list[s];
+                    int nw = text_width(f_bold, g->name), cx = sx + sw / 2;
+                    if (nw > 420) nw = 420;
+                    if (cx < 40 + nw / 2) cx = 40 + nw / 2;
+                    if (cx > SW - 40 - nw / 2) cx = SW - 40 - nw / 2;
+                    shadow(sx, sy, sw, shh, 18, 160);
+                    rrect(sx - 10, sy - 10, sw + 20, shh + 20, 26, with_alpha(C_ACCENT, 50 + (int)(60 * pulse)));
+                    rrect(sx - 5, sy - 5, sw + 10, shh + 10, 21, C_ACCENT);
+                    tile(g, sx, sy, sw, shh, 1, &dl);
+                    text(f_bold, cx, sy - 38, C_ACCENT, AL_CENTER, 420, "%s", g->name);
+                }
+                clip_pop(old);
+                /* scroll position */
+                if (n > COLS * 2) {
+                    int rows = (int)((n + COLS - 1) / COLS), th = VIEW_BOTTOM - VIEW_TOP - 40;
+                    int kh = th * 2 / rows < 30 ? 30 : th * 2 / rows;
+                    rrect(SW - 14, VIEW_TOP + 20, 4, th, 2, (SDL_Color){255, 255, 255, 25});
+                    rrect(SW - 14, VIEW_TOP + 20 + (th - kh) * row / (rows > 1 ? rows - 1 : 1), 4, kh, 2, with_alpha(C_TEXT, 150));
+                }
+            }
+            if (search[0]) {
+                static const char *const h[] = {"L", "", "R", "Tabs", "Y", "Search", "B", "Clear search", "X", "Autorun", "ZR", "Refresh", "-", "Menu", "+", "Exit", "A", "Open"};
+                hint_bar(h, 9);
+            } else {
+                static const char *const h[] = {"L", "", "R", "Tabs", "Y", "Search", "X", "Autorun", "ZR", "Refresh", "-", "Menu", "+", "Exit", "A", "Open"};
+                hint_bar(h, 8);
+            }
+            /* input */
+            if (tap >= H_TAB && tap < H_TAB + 2) tab = tap - H_TAB, pop = 0;
+            if (tap >= H_TILE && (size_t)(tap - H_TILE) < n) {
+                if ((size_t)(tap - H_TILE) == sel[t]) down |= HidNpadButton_A;
+                else sel[t] = (size_t)(tap - H_TILE), pop = 0;
+            }
+            if (n) {
+                size_t s0 = sel[t];
+                if ((down & HidNpadButton_AnyLeft) && sel[t] > 0) --sel[t];
+                if ((down & HidNpadButton_AnyRight) && sel[t] + 1 < n) ++sel[t];
+                if ((down & HidNpadButton_AnyUp) && sel[t] >= COLS) sel[t] -= COLS;
+                if (down & HidNpadButton_AnyDown) {
+                    if (sel[t] + COLS < n) sel[t] += COLS;
+                    else if (sel[t] / COLS < (n - 1) / COLS) sel[t] = n - 1;
+                }
+                if (sel[t] != s0) pop = 0;
+                sel_app[t] = lib[list[sel[t]]].app_id;
+            }
+            if ((down & HidNpadButton_R) && t == 0) tab = 1, pop = 0;
+            if ((down & HidNpadButton_L) && t == 1) tab = 0, pop = 0;
+            if (down & HidNpadButton_Y) {
+                keyboard("Search your games", search, search, sizeof(search));
+                sel[0] = sel[1] = 0;
+                scroll[0] = scroll[1] = scroll_to[0] = scroll_to[1] = 0;
+            }
+            if ((down & HidNpadButton_B) && search[0]) { search[0] = 0; sel[0] = sel[1] = 0; scroll[0] = scroll[1] = scroll_to[0] = scroll_to[1] = 0; }
+            else if (down & HidNpadButton_B) screen = S_HOME;
+            if (down & HidNpadButton_ZR) steam_provider_refresh_library(p);
+            if (down & HidNpadButton_X) { ar_back = S_LIBRARY; screen = S_AUTORUN; ar_sel = 0; down = 0; }
+            if ((down & HidNpadButton_A) && n) {
+                game = lib[list[sel[t]]];
+                steam_provider_inspect(p, game.app_id);
+                act_sig = -1;
+                game_row = game_post = 0;
+                game_scroll = game_scroll_to = 0;
+                game_back = S_LIBRARY;
+                screen = S_GAME;
+            }
+            if (down & HidNpadButton_Plus) {
+                if (dl.app_id && steam_download_active(dl.state)) { confirm = C_EXIT_DL; back = S_LIBRARY; screen = S_CONFIRM; dlg_sel = 0; }
+                else quit = 1;
+            }
+        } else if (screen == S_HOME) {
+            size_t total = shelf_n + 1, k;
+            const struct steam_game *cur;
+            int cards = feed_n < 10 ? (int)feed_n : 10, sx = 0, sy = 0, sw = 0, shh = 0;
+            float left, target;
+            if (home_sel >= total) home_sel = total - 1;
+            if (card_sel >= cards) card_sel = cards ? cards - 1 : 0;
+            if (!cards) home_row = 0;
+            cur = home_sel < shelf_n ? shelf[home_sel] : NULL;
+            backdrop(home_row == 1 ? feed[card_sel].app : cur ? cur->app_id : 0, 190);
+            top_bar("Home", 1, dl_name, &dl);
+            if (!lib_n) {
+                if (lv.state == STEAM_LIBRARY_FAILED) {
+                    text(f_big, 60, 150, C_BAD, AL_LEFT, 0, "Couldn't load your library");
+                    text(f_mid, 60, 200, C_DIM, AL_LEFT, 0, "Error %u. Open Library and press ZR to try again.", lv.error);
+                } else {
+                    spinner(90, 200, 22);
+                    text(f_mid, 130, 200 - TTF_FontHeight(f_mid) / 2, C_TEXT, AL_LEFT, 0, "Loading your games");
+                }
+            } else {
+                text(f_bold, 60, 84, home_row == 0 ? C_TEXT : C_DIM, AL_LEFT, 0, "%s", shelf_recent ? "Recent games" : "Your games");
+                /* the shelf scrolls so the chosen game stays in view */
+                if (cur) WANT(cur);
+                left = 60.0f + (float)home_sel * (SHELF_W + SHELF_GAP);
+                target = home_scroll_to;
+                if (left - target < 60) target = left - 60;
+                if (left + SHELF_BIG_W - target > SW - 60) target = left + SHELF_BIG_W - (SW - 60);
+                home_scroll_to = target;
+                home_scroll += (target - home_scroll) * 0.28f;
+                if (fabsf(target - home_scroll) < 0.5f) home_scroll = target;
+                for (k = 0; k < total; ++k) {
+                    int big = k == home_sel, w = big ? SHELF_BIG_W : SHELF_W, h = big ? SHELF_BIG_H : SHELF_H;
+                    int x = 60 + (int)k * (SHELF_W + SHELF_GAP) + (k > home_sel ? SHELF_BIG_W - SHELF_W : 0) - (int)home_scroll;
+                    int y = SHELF_BOTTOM - h;
+                    if (k < shelf_n) WANT(shelf[k]);
+                    if (x + w < 0 || x > SW) continue;
+                    hit(H_SHELF + (int)k, x, y, w, h);
+                    if (big) { sx = x; sy = y; sw = w; shh = h; continue; }
+                    if (k < shelf_n) tile(shelf[k], x, y, w, h, 1, &dl);
+                    else library_card(x, y, w, h, lib_n);
+                }
+                if (sw) {
+                    shadow(sx, sy, sw, shh, 18, 170);
+                    if (home_row == 0) {
+                        double pulse = 0.5 + 0.5 * sin(now / 230.0);
+                        rrect(sx - 10, sy - 10, sw + 20, shh + 20, 26, with_alpha(C_ACCENT, 50 + (int)(60 * pulse)));
+                        rrect(sx - 5, sy - 5, sw + 10, shh + 10, 21, C_WHITE);
+                    }
+                    if (cur) tile(cur, sx, sy, sw, shh, 1, &dl);
+                    else library_card(sx, sy, sw, shh, lib_n);
+                }
+                /* the chosen game's name and state under the shelf */
+                if (cur) {
+                    int active = dl.app_id == cur->app_id && steam_download_active(dl.state);
+                    char c[32];
+                    text(f_big, 60, 398, C_TEXT, AL_LEFT, SW - 120, "%s", cur->name);
+                    if (active) snprintf(c, sizeof(c), "Downloading %d%%", pct(&dl));
+                    chip(60, 446, active ? c : cur->installed == 1 ? "Installed" : cur->installed == 2 ? "Paused" : "Not installed",
+                         active ? C_ACCENT : cur->installed == 1 ? C_GOOD : cur->installed == 2 ? C_WARN : C_DIM);
+                } else {
+                    text(f_big, 60, 398, C_TEXT, AL_LEFT, 0, "Library");
+                    text(f_small, 60, 448, C_DIM, AL_LEFT, 0, "All %zu games you own", lib_n);
+                }
+                /* news for the games on the shelf */
+                text(f_bold, 60, 488, home_row == 1 ? C_TEXT : C_DIM, AL_LEFT, 0, "What's new");
+                if (cards) {
+                    float l2 = 60.0f + (float)card_sel * (CARD_W + 20), t2 = card_scroll_to;
+                    if (l2 - t2 < 60) t2 = l2 - 60;
+                    if (l2 + CARD_W - t2 > SW - 60) t2 = l2 + CARD_W - (SW - 60);
+                    card_scroll_to = t2;
+                    card_scroll += (t2 - card_scroll) * 0.28f;
+                    if (fabsf(t2 - card_scroll) < 0.5f) card_scroll = t2;
+                    for (k = 0; k < (size_t)cards; ++k) {
+                        int x = 60 + (int)k * (CARD_W + 20) - (int)card_scroll;
+                        const struct steam_game *g;
+                        if (x + CARD_W < 0 || x > SW) continue;
+                        g = find_game(feed[k].app);
+                        news_card(H_CARD + (int)k, feed + k, g ? g->name : "", x, CARD_Y, CARD_W, CARD_H, home_row == 1 && (int)k == card_sel);
+                    }
+                } else if (feed_state == NEWS_FAILED) {
+                    text(f_small, 60, 530, C_DIM, AL_LEFT, 0, "Couldn't get news from Steam. Check the internet connection.");
+                } else if (feed_state == NEWS_READY || !shelf_n) {
+                    text(f_small, 60, 530, C_DIM, AL_LEFT, 0, "No news for these games yet.");
+                } else {
+                    spinner(80, 545, 14);
+                    text(f_small, 108, 545 - TTF_FontHeight(f_small) / 2, C_DIM, AL_LEFT, 0, "Getting news for these games");
+                }
+            }
+            {
+                static const char *const h[] = {"X", "Autorun", "Y", "All news", "-", "Menu", "+", "Exit", "A", "Open"};
+                hint_bar(h, 5);
+            }
+            /* input */
+            if (tap >= H_SHELF && tap < H_SHELF + (int)total && lib_n) {
+                if (home_row == 0 && (size_t)(tap - H_SHELF) == home_sel) down |= HidNpadButton_A;
+                else { home_row = 0; home_sel = (size_t)(tap - H_SHELF); }
+            }
+            if (tap >= H_CARD && tap < H_CARD + cards) {
+                if (home_row == 1 && tap - H_CARD == card_sel) down |= HidNpadButton_A;
+                else { home_row = 1; card_sel = tap - H_CARD; }
+            }
+            if (home_row == 0) {
+                if ((down & HidNpadButton_AnyLeft) && home_sel > 0) --home_sel;
+                if ((down & HidNpadButton_AnyRight) && home_sel + 1 < total) ++home_sel;
+            } else {
+                if ((down & HidNpadButton_AnyLeft) && card_sel > 0) --card_sel;
+                if ((down & HidNpadButton_AnyRight) && card_sel + 1 < cards) ++card_sel;
+            }
+            if ((down & HidNpadButton_AnyDown) && cards && lib_n) home_row = 1;
+            if (down & HidNpadButton_AnyUp) home_row = 0;
+            if ((down & HidNpadButton_A) && lib_n) {
+                if (home_row == 1 && card_sel < cards) {
+                    article = feed[card_sel];
+                    news_app = 0;
+                    art_scroll = art_scroll_to = 0;
+                    art_h = 0;
+                    article_back = S_HOME;
+                    screen = S_ARTICLE;
+                } else if (cur) {
+                    game = *cur;
+                    steam_provider_inspect(p, game.app_id);
+                    act_sig = -1;
+                    game_row = game_post = 0;
+                    game_scroll = game_scroll_to = 0;
+                    game_back = S_HOME;
+                    screen = S_GAME;
+                } else screen = S_LIBRARY;
+            }
+            if (down & HidNpadButton_Y) { news_app = 0; news_sel = 0; news_scroll = news_scroll_to = 0; news_back = S_HOME; screen = S_NEWS; }
+            if (down & HidNpadButton_X) { ar_back = S_HOME; screen = S_AUTORUN; ar_sel = 0; }
+            if (down & HidNpadButton_Plus) {
+                if (dl.app_id && steam_download_active(dl.state)) { confirm = C_EXIT_DL; back = S_HOME; screen = S_CONFIRM; dlg_sel = 0; }
+                else quit = 1;
+            }
+        } else if (screen == S_NEWS) {
+            /* a list of posts on the left, the chosen one on the right */
+            const struct steam_game *ng = news_app ? find_game(news_app) : NULL;
+            int n = (int)feed_n, k, y;
+            if (news_sel >= n) news_sel = n ? n - 1 : 0;
+            backdrop(n ? feed[news_sel].app : news_app, 110);
+            top_bar(news_app ? (ng ? ng->name : "News") : "What's new", 1, dl_name, &dl);
+            if (!n) {
+                if (feed_state == NEWS_FAILED) {
+                    text(f_big, SW / 2, 300, C_TEXT, AL_CENTER, 0, "Couldn't get news");
+                    text(f_mid, SW / 2, 350, C_DIM, AL_CENTER, 0, "Steam's news server didn't answer. Check the internet connection.");
+                } else if (feed_state == NEWS_READY || (!news_app && !shelf_n)) {
+                    text(f_big, SW / 2, 300, C_TEXT, AL_CENTER, 0, "No news yet");
+                    text(f_mid, SW / 2, 350, C_DIM, AL_CENTER, 0, "%s", news_app ? "Steam has no posts for this game." : "News shows up here for the games on your home screen.");
+                } else {
+                    spinner(SW / 2, 320, 30);
+                    text(f_mid, SW / 2, 380, C_TEXT, AL_CENTER, 0, "Getting news");
+                }
+            } else {
+                const struct news_item *it = feed + news_sel;
+                const struct steam_game *g;
+                char when[32];
+                float target = news_scroll_to, ry = (float)(news_sel * 80);
+                SDL_Rect old;
+                if (ry < target) target = ry;
+                if (ry + 80 - target > 550) target = ry + 80 - 550;
+                news_scroll_to = target;
+                news_scroll += (target - news_scroll) * 0.28f;
+                if (fabsf(target - news_scroll) < 0.5f) news_scroll = target;
+                old = clip_push(0, 92, 520, 556);
+                for (k = 0; k < n; ++k) {
+                    int ty = 96 + k * 80 - (int)news_scroll, f = k == news_sel;
+                    if (ty + 80 < 92 || ty > 648) continue;
+                    g = find_game(feed[k].app);
+                    news_date(feed[k].date, when);
+                    if (f) {
+                        rrect(56, ty - 4, 448, 78, 16, C_ACCENT);
+                        rrect(60, ty, 440, 70, 14, C_WHITE);
+                    } else rrect(60, ty, 440, 70, 14, (SDL_Color){255, 255, 255, 18});
+                    text(f_tiny, 80, ty + 10, f ? C_DARK : C_ACCENT, AL_LEFT, 280, "%s", news_app ? feed[k].label : g ? g->name : "");
+                    text(f_tiny, 480, ty + 10, f ? C_DARK : C_FAINT, AL_RIGHT, 0, "%s", when);
+                    text(f_bold, 80, ty + 34, f ? C_DARK : C_TEXT, AL_LEFT, 400, "%s", feed[k].title);
+                    hit(H_NEWS + k, 60, ty < 92 ? 92 : ty, 440, 70);
+                }
+                clip_pop(old);
+                g = find_game(it->app);
+                news_date(it->date, when);
+                rrect(530, 92, 690, 556, 20, C_PANEL);
+                old = clip_push(530, 100, 690, 498);
+                y = 116;
+                y += text_wrap(f_big, 560, y, C_TEXT, 630, "%s", it->title) + 8;
+                text(f_small, 560, y, C_DIM, AL_LEFT, 630, "%s%s%s%s%s", g ? g->name : "", g && when[0] ? "  \xC2\xB7  " : "", when,
+                     it->label[0] ? "  \xC2\xB7  " : "", it->label);
+                y += 40;
+                text_wrap(f_small, 560, y, C_TEXT, 630, "%s", it->text[0] ? it->text : "This post has only pictures or video, which aren't shown here.");
+                clip_pop(old);
+                text(f_small, 560, 608, C_ACCENT, AL_LEFT, 0, "Press A to read all of it");
+            }
+            {
+                static const char *const h[] = {"B", "Back", "-", "Menu", "A", "Read"};
+                hint_bar(h, n ? 3 : 2);
+            }
+            if (tap >= H_NEWS && tap < H_NEWS + n) {
+                if (tap - H_NEWS == news_sel) down |= HidNpadButton_A;
+                else news_sel = tap - H_NEWS;
+            }
+            if ((down & HidNpadButton_AnyUp) && news_sel > 0) --news_sel;
+            if ((down & HidNpadButton_AnyDown) && news_sel + 1 < n) ++news_sel;
+            if (down & HidNpadButton_B) screen = news_back;
+            else if ((down & HidNpadButton_A) && n) {
+                article = feed[news_sel];
+                art_scroll = art_scroll_to = 0;
+                art_h = 0;
+                article_back = S_NEWS;
+                screen = S_ARTICLE;
+            }
+        } else if (screen == S_ARTICLE) {
+            /* one post, as plain text; pictures, video and links are left out */
+            const struct steam_game *ag = find_game(article.app);
+            char when[32];
+            int y, view = 518;
+            float maxs = art_h > view ? (float)(art_h - view) : 0;
+            SDL_Rect old;
+            if (down & HidNpadButton_AnyDown) art_scroll_to += 90;
+            if (down & HidNpadButton_AnyUp) art_scroll_to -= 90;
+            if (down & HidNpadButton_R) art_scroll_to += view - 60;
+            if (down & HidNpadButton_L) art_scroll_to -= view - 60;
+            if (art_scroll_to > maxs) art_scroll_to = maxs;
+            if (art_scroll_to < 0) art_scroll_to = 0;
+            art_scroll += (art_scroll_to - art_scroll) * 0.3f;
+            if (fabsf(art_scroll_to - art_scroll) < 0.5f) art_scroll = art_scroll_to;
+            backdrop(article.app, 90);
+            top_bar(ag ? ag->name : "News", 1, dl_name, &dl);
+            rrect(140, 84, 1000, 562, 20, C_PANEL);
+            old = clip_push(140, 100, 1000, 530);
+            y = 112 - (int)art_scroll;
+            y += text_wrap(f_title, 180, y, C_TEXT, 920, "%s", article.title) + 10;
+            news_date(article.date, when);
+            text(f_small, 180, y, C_DIM, AL_LEFT, 920, "%s%s%s", when, when[0] && article.label[0] ? "  \xC2\xB7  " : "", article.label);
+            y += 44;
+            y += text_wrap(f_mid, 180, y, C_TEXT, 920, "%s", article.text[0] ? article.text : "This post has only pictures or video, which aren't shown here.") + 28;
+            y += text_wrap(f_tiny, 180, y, C_FAINT, 920, "Pictures, video and links are left out, and long posts are cut short. The full post is in the Steam app.");
+            art_h = y + (int)art_scroll - 112 + 16;
+            clip_pop(old);
+            if (maxs > 0) {
+                int th = 500, kh = th * view / art_h < 40 ? 40 : th * view / art_h;
+                rrect(1122, 110, 4, th, 2, (SDL_Color){255, 255, 255, 25});
+                rrect(1122, 110 + (int)((th - kh) * (art_scroll / maxs)), 4, kh, 2, with_alpha(C_TEXT, 150));
+            }
+            {
+                static const char *const h[] = {"L", "", "R", "Page", "B", "Back", "-", "Menu"};
+                static const char *const h2[] = {"B", "Back", "-", "Menu"};
+                if (maxs > 0) hint_bar(h, 4);
+                else hint_bar(h2, 2);
+            }
+            if (down & HidNpadButton_B) screen = article_back;
+        } else if (screen == S_CONFIRM) {
+            static const char *const title[] = {"", "Log out?", "Uninstall this game?", "Delete the download?", "Verify and update?",
+                                                "Not much free space", "This game needs Steam", "A download is running"};
+            static const char *const msg[] = {
+                "",
+                "This deletes the saved sign-in from this Switch. Installed games stay on the SD card.",
+                "Its folder on the SD card is deleted, including any saves the game keeps inside it.",
+                "Everything downloaded so far for this game is removed.",
+                "Every file is checked against Steam, and anything missing, damaged or out of date is downloaded. The game can't be played until it finishes. Files you added, like configs and launch options, are kept.",
+                "There may not be enough free space on the SD card for this game. Install anyway?",
+                "This game's program needs steam_api.dll to start, which talks to the Steam client. The Steam client can't run here, so the game will probably close or show a Steam error. Try anyway?",
+                "What's downloaded is kept, and the download resumes when you open the game and choose Resume.",
+            };
+            static const char *const yes[] = {"", "Log out", "Uninstall", "Delete", "Verify", "Install anyway", "Play anyway", "Exit"};
+            const struct steam_game *bg = NULL;
+            int cw, yw, cx;
+            if (back == S_LIBRARY && tab >= 0 && tab_n[tab]) bg = lib + tab_list[tab][sel[tab] < tab_n[tab] ? sel[tab] : 0];
+            else if (back == S_GAME || back == S_PROPS || back == S_EXES || back == S_PERF) bg = &game;
+            backdrop(bg ? bg->app_id : 0, 200);
+            if (bg) WANT(bg);
+            top_bar("", 0, dl_name, &dl);
+            fill(0, 0, SW, SH, (SDL_Color){0, 0, 0, 120});
+            shadow(250, 180, 780, 340, 28, 180);
+            rrect(250, 180, 780, 340, 28, (SDL_Color){30, 34, 42, 252});
+            text(f_big, 290, 214, C_TEXT, AL_LEFT, 700, "%s", title[confirm]);
+            text_wrap(f_mid, 290, 266, C_DIM, 700, "%s", msg[confirm]);
+            yw = text_width(f_bold, yes[confirm]) + 64;
+            cw = text_width(f_bold, "Cancel") + 64;
+            cx = 990 - yw - 16 - cw;
+            focus_pill(H_DLG + 0, cx, 436, "Cancel", dlg_sel == 0, 0);
+            focus_pill(H_DLG + 1, 990 - yw, 436, yes[confirm], dlg_sel == 1, 0);
+            {
+                static const char *const h[] = {"B", "Cancel", "A", "OK"};
+                hint_bar(h, 2);
+            }
+            if (tap == H_DLG || tap == H_DLG + 1) { dlg_sel = tap - H_DLG; down |= HidNpadButton_A; }
+            if (down & HidNpadButton_AnyLeft) dlg_sel = 0;
+            if (down & HidNpadButton_AnyRight) dlg_sel = 1;
+            if ((down & HidNpadButton_B) || ((down & HidNpadButton_A) && dlg_sel == 0)) { screen = back; confirm = C_NONE; }
+            else if (down & HidNpadButton_A) {
+                char why[256] = "";
+                enum confirm c = confirm;
+                screen = back;
+                confirm = C_NONE;
+                switch (c) {
+                case C_LOGOUT: steam_provider_logout(p); saved = 0; screen = S_SIGNIN; break;
+                case C_UNINSTALL:
+                    if (!steam_provider_uninstall(p, game.app_id)) snprintf(why, sizeof(why), "Couldn't uninstall right now.");
+                    break;
+                case C_DELETE_DL: steam_provider_cancel_download(p); break;
+                case C_VERIFY:
+                    if (dl.app_id && steam_download_active(dl.state)) { snprintf(why, sizeof(why), "Wait for the current download to finish first."); break; }
+                    verify_game(p, game.app_id, why, sizeof(why));
+                    break;
+                case C_INSTALL_LOW:
+                    if (steam_provider_install(p, game.app_id)) snprintf(dl_name, sizeof(dl_name), "%s", game.name);
+                    else snprintf(why, sizeof(why), "Couldn't start the download right now.");
+                    break;
+                case C_LAUNCH_STEAMAPI:
+                    if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
+                    else if (launch(launch_exe, why, sizeof(why))) { recent_add(game.app_id); quit = 1; }
+                    break;
+                case C_EXIT_DL: quit = 1; break;
+                default: break;
+                }
+                if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
+            }
+        } else if (screen == S_UPDATE) {
+            /* Update SteamNX itself from its GitHub releases. */
+            enum { UP_INSTALL = 1, UP_CHECK = 2, UP_CANCEL = 3, UP_RESTART = 4 };
+            int acts[2], nact = 0, x = 180, y, k, busy = su.job != SELF_IDLE;
+            char a[32], b[32], label[96];
+            const char *head;
+            SDL_Color hc;
+            fill(0, 0, SW, SH, C_BG);
+            ramp(0, 0, SW, 420, with_alpha(C_ACCENT, 26), 1, 1);
+            ramp(0, SH - 300, SW, 300, (SDL_Color){120, 90, 240, 22}, 1, 0);
+            top_bar("Update SteamNX", 0, dl_name, &dl);
+            shadow(120, 96, 1040, 528, 28, 140);
+            rrect(120, 96, 1040, 528, 28, (SDL_Color){24, 27, 34, 240});
+            text(f_title, 180, 130, C_TEXT, AL_LEFT, 0, "Update SteamNX");
+            text_wrap(f_small, 180, 186, C_DIM, 920,
+                      "New versions come from SteamNX's official GitHub releases. Nothing is downloaded until you choose Update, and the old copy is kept as SteamNX.nro.bak.");
+            y = 250;
+            if (su.installed_now) head = "Updated. Restart to use it", hc = C_GOOD;
+            else if (su.job == SELF_CHECKING) head = "Looking for the newest release", hc = C_TEXT;
+            else if (busy) head = su.job == SELF_DOWNLOADING ? "Downloading SteamNX" : "Putting the new version in place", hc = C_TEXT;
+            else if (su.checked && su.newer) head = "Update available", hc = C_WARN;
+            else if (su.checked) head = "Up to date", hc = C_GOOD;
+            else head = "Not checked yet", hc = C_DIM;
+            if (su.job == SELF_CHECKING) { spinner(x + 16, y + 18, 14); text(f_big, x + 46, y, hc, AL_LEFT, 860, "%s", head); }
+            else text(f_big, x, y, hc, AL_LEFT, 900, "%s", head);
+            y += 52;
+            if (busy && su.job != SELF_CHECKING) {
+                double frac = su.total ? (double)su.current / su.total : 0;
+                if (frac > 1) frac = 1;
+                progress(x, y, 920, 12, frac, su.committing ? C_WARN : C_ACCENT);
+                human(su.current, a);
+                human(su.total, b);
+                if (su.total) text(f_small, x, y + 22, C_DIM, AL_LEFT, 0, "%s of %s", a, b);
+                text(f_small, x + 920, y + 22, C_DIM, AL_RIGHT, 0, "%d%%", (int)(frac * 100));
+                y += 92;
+            } else {
+                human(su.size, a);
+                stat_col(x, y, "On this Switch", STEAMNX_VERSION);
+                stat_col(x + 320, y, "Newest official release", su.checked ? su.latest : "Not checked yet");
+                stat_col(x + 640, y, "Download size", su.checked ? a : "-");
+                y += 74;
+            }
+            if (su.error[0]) y += text_wrap(f_small, x, y, su.quiet_error ? C_DIM : C_BAD, 920, "%s", su.error) + 10;
+            (void)y;
+            if (busy) { if (su.job == SELF_DOWNLOADING) acts[nact++] = UP_CANCEL; }
+            else if (su.installed_now) acts[nact++] = UP_RESTART;
+            else {
+                if (su.checked && su.newer) acts[nact++] = UP_INSTALL;
+                acts[nact++] = UP_CHECK;
+            }
+            if (up_sel >= nact) up_sel = nact ? nact - 1 : 0;
+            for (k = 0, x = 180; k < nact; ++k) {
+                if (acts[k] == UP_INSTALL) snprintf(label, sizeof(label), "Update to %s", su.latest);
+                else snprintf(label, sizeof(label), "%s", acts[k] == UP_CHECK ? "Check again" : acts[k] == UP_RESTART ? "Restart SteamNX" : "Cancel");
+                x += focus_pill(H_AR + k, x, 498, label, k == up_sel, acts[k] == UP_INSTALL || acts[k] == UP_RESTART) + 20;
+            }
+            if (su.checked)
+                text_wrap(f_tiny, 180, 574, C_FAINT, 920, "The download is checked against the SHA-256 GitHub publishes for this release (%.16s...) and must be a Switch homebrew app before it replaces this one. Release notes: github.com/modforgeyt/SteamNX/releases", su.digest);
+            else
+                text_wrap(f_tiny, 180, 574, C_FAINT, 920, "The download is checked against the SHA-256 GitHub publishes for the release and must be a Switch homebrew app before it replaces this one. Releases: github.com/modforgeyt/SteamNX/releases");
+            if (nact) {
+                static const char *const h[] = {"B", "Back", "A", "Select"};
+                hint_bar(h, 2);
+            } else {
+                static const char *const h[] = {"B", "Back"};
+                hint_bar(h, 1);
+            }
+            if (tap >= H_AR && tap < H_AR + nact) { up_sel = tap - H_AR; down |= HidNpadButton_A; }
+            if ((down & HidNpadButton_AnyLeft) && up_sel > 0) --up_sel;
+            if ((down & HidNpadButton_AnyRight) && up_sel + 1 < nact) ++up_sel;
+            if (down & HidNpadButton_B) screen = st.state == STEAM_ONLINE ? up_back : S_SIGNIN;
+            else if ((down & HidNpadButton_A) && nact) {
+                switch (acts[up_sel]) {
+                case UP_INSTALL: self_update_install(); up_sel = 0; break;
+                case UP_CHECK: self_update_check(); break;
+                case UP_CANCEL: self_update_cancel(); break;
+                case UP_RESTART: {
+                    char args[600];
+                    if ((size_t)snprintf(args, sizeof(args), "\"%s\"", su.nro) < sizeof(args) && R_SUCCEEDED(envSetNextLoad(su.nro, args))) quit = 1;
+                    else { snprintf(toast, sizeof(toast), "Couldn't restart by itself. Exit and open SteamNX again from the Homebrew Menu."); toast_until = now + 6000; }
+                    break;
+                }
+                }
+            }
+            if (down & HidNpadButton_Plus) quit = 1;
+        } else if (screen == S_AUTORUN) {
+            /* Install or update Autorun, the Windows game runner. */
+            enum { AR_INSTALL = 1, AR_CHECK = 2, AR_CANCEL = 3 };
+            int acts[2], nact = 0, x = 180, y, k, busy = ar.job != AUTORUN_IDLE;
+            char a[32], b[32], label[96];
+            const char *head;
+            SDL_Color hc;
+            fill(0, 0, SW, SH, C_BG);
+            ramp(0, 0, SW, 420, with_alpha(C_ACCENT, 26), 1, 1);
+            ramp(0, SH - 300, SW, 300, (SDL_Color){120, 90, 240, 22}, 1, 0);
+            top_bar("Autorun", 0, dl_name, &dl);
+            shadow(120, 96, 1040, 528, 28, 140);
+            rrect(120, 96, 1040, 528, 28, (SDL_Color){24, 27, 34, 240});
+            text(f_title, 180, 130, C_TEXT, AL_LEFT, 0, "Autorun");
+            text_wrap(f_small, 180, 186, C_DIM, 920,
+                      "Autorun runs the Windows games. This app installs and updates it for you from its official GitHub releases, so it's the only thing you need to put on the SD card.");
+            y = 250;
+            if (ar.recovery) head = "Setup needs attention", hc = C_BAD;
+            else if (ar.job == AUTORUN_CHECKING) head = "Looking for the newest release", hc = C_TEXT;
+            else if (busy) head = ar.job == AUTORUN_DOWNLOADING ? "Downloading Autorun" : ar.committing ? "Installing Autorun" : "Getting ready to install", hc = C_TEXT;
+            else if (!ar.present) head = "Not installed", hc = C_WARN;
+            else if (ar.update) head = "Update available", hc = C_WARN;
+            else head = "Installed", hc = C_GOOD;
+            if (ar.job == AUTORUN_CHECKING) { spinner(x + 16, y + 18, 14); text(f_big, x + 46, y, hc, AL_LEFT, 860, "%s", head); }
+            else text(f_big, x, y, hc, AL_LEFT, 900, "%s", head);
+            y += 52;
+            if (busy && ar.job != AUTORUN_CHECKING) {
+                double frac = ar.total ? (double)ar.current / ar.total : 0;
+                if (frac > 1) frac = 1;
+                progress(x, y, 920, 12, frac, ar.committing ? C_WARN : C_ACCENT);
+                human(ar.current, a);
+                human(ar.total, b);
+                if (ar.total) text(f_small, x, y + 22, C_DIM, AL_LEFT, 0, "%s of %s", a, b);
+                text(f_small, x + 920, y + 22, C_DIM, AL_RIGHT, 0, "%d%%", (int)(frac * 100));
+                if (ar.committing) text(f_small, x, y + 56, C_WARN, AL_LEFT, 0, "Don't turn off the Switch until this finishes.");
+                y += 92;
+            } else {
+                human(ar.size, a);
+                stat_col(x, y, "On this Switch", !ar.present ? "Nothing yet" : ar.installed[0] ? ar.installed : "Unknown version");
+                stat_col(x + 320, y, "Newest official release", ar.checked ? ar.latest : "Not checked yet");
+                stat_col(x + 640, y, "Download size", ar.checked ? a : "-");
+                y += 74;
+            }
+            if (ar.error[0]) y += text_wrap(f_small, x, y, C_BAD, 920, "%s", ar.error) + 10;
+            if (!busy && ar.present && !ar.recovery) {
+                y += 4;
+                note(x, &y, ar.installed_now ? C_WARN : C_DIM, 920,
+                     "Once, after the first install: open Autorun from the Homebrew Menu and run its Quick setup. It adds Autorun to the HOME menu so games get full memory, downloads the Windows DLLs games need, and offers the boot changes a few games need. This app doesn't do those for you.");
+            }
+            /* actions */
+            if (busy) { if (ar.job != AUTORUN_CHECKING && !ar.committing) acts[nact++] = AR_CANCEL; }
+            else if (!ar.recovery) {
+                if (!ar.present || ar.update || !ar.checked) acts[nact++] = AR_INSTALL;
+                acts[nact++] = AR_CHECK;
+            }
+            if (ar_sel >= nact) ar_sel = nact ? nact - 1 : 0;
+            for (k = 0, x = 180; k < nact; ++k) {
+                if (acts[k] == AR_INSTALL) {
+                    if (!ar.present) snprintf(label, sizeof(label), "Install Autorun");
+                    else if (ar.update) snprintf(label, sizeof(label), "Update to %s", ar.latest);
+                    else snprintf(label, sizeof(label), "Install the newest");
+                } else snprintf(label, sizeof(label), "%s", acts[k] == AR_CHECK ? "Check again" : "Cancel");
+                x += focus_pill(H_AR + k, x, 498, label, k == ar_sel, acts[k] == AR_INSTALL) + 20;
+            }
+            if (ar.checked)
+                text_wrap(f_tiny, 180, 574, C_FAINT, 920, "The download is checked against the SHA-256 GitHub publishes for this release (%.16s...) before anything is installed. Autorun is free software, LGPL-2.1+: github.com/autorunhq/autorun", ar.digest);
+            else
+                text_wrap(f_tiny, 180, 574, C_FAINT, 920, "The download is checked against the SHA-256 GitHub publishes for the release before anything is installed. Autorun is free software, LGPL-2.1+: github.com/autorunhq/autorun");
+            if (nact) {
+                static const char *const h[] = {"B", "Back", "A", "Select"};
+                hint_bar(h, 2);
+            } else {
+                static const char *const h[] = {"B", "Back"};
+                hint_bar(h, 1);
+            }
+            if (tap >= H_AR && tap < H_AR + nact) { ar_sel = tap - H_AR; down |= HidNpadButton_A; }
+            if ((down & HidNpadButton_AnyLeft) && ar_sel > 0) --ar_sel;
+            if ((down & HidNpadButton_AnyRight) && ar_sel + 1 < nact) ++ar_sel;
+            if (down & HidNpadButton_B) screen = st.state == STEAM_ONLINE ? ar_back : S_SIGNIN;
+            else if ((down & HidNpadButton_A) && nact) {
+                switch (acts[ar_sel]) {
+                case AR_INSTALL:
+                    autorun_setup_install();
+                    ar_sel = 0;
+                    break;
+                case AR_CHECK: autorun_setup_check(); break;
+                case AR_CANCEL: autorun_setup_cancel(); break;
+                }
+            }
+            if (down & HidNpadButton_Plus) quit = 1;
+        } else {
+            struct steam_app_view av;
+            struct steam_remove_view rv;
+            char a[32], b[32], c[32];
+            int installed, partial, removing, steamapi, runtime, acts[6], nact = 0, sig, x0 = 410, px = 60, pw = 700, oy = 0, x, y, k;
+            int mine = dl.app_id == game.app_id;
+            int active = mine && steam_download_active(dl.state);
+            int stopped = mine && (dl.state == STEAM_DOWNLOAD_CANCELLED || dl.state == STEAM_DOWNLOAD_ERROR);
+            int ready;
+            uint64_t freeb, size_on_sd;
+            const char *exe = info.exe, *dir = info.dir;
+            /* What's on the SD card is looked at about once a second, not every
+             * frame, to stay out of the way of a running download. */
+            if (info.app != game.app_id || (Uint32)(now - info.at) > 1000 || info.dl_state != (int)dl.state) {
+                memset(&info, 0, sizeof(info));
+                info.app = game.app_id;
+                info.at = now;
+                info.dl_state = (int)dl.state;
+                info.installed = steam_install_present(ROOT, game.app_id);
+                if (info.installed) {
+                    steam_storage_directory(ROOT, game.app_id, info.dir);
+                    steam_install_executable(ROOT, game.app_id, info.exe);
+                    info.size = installed_size(info.dir);
+                    info.steamapi = info.exe[0] ? steam_api_use(info.exe) : STEAM_API_NONE;
+                }
+                info.partial = !info.installed && partial_download(game.app_id);
+                info.runtime = is_file(RUNTIME);
+                info.freeb = free_space();
+            }
+            installed = info.installed;
+            partial = info.partial && !active && !stopped;
+            steamapi = info.steamapi;
+            runtime = info.runtime;
+            freeb = info.freeb;
+            size_on_sd = info.size;
+            steam_provider_app_status(p, &av);
+            steam_provider_remove_status(p, &rv);
+            removing = rv.busy && rv.app_id == game.app_id;
+            ready = av.app_id == game.app_id && av.state == 2;
+            if (!installed && (screen == S_PROPS || screen == S_EXES || screen == S_PERF)) screen = S_GAME;
+            WANT(&game);
+
+            if (screen == S_GAME) {
+                /* the game's art across the top with its name over it, a bar
+                 * with Play, the details, and the game's updates and news
+                 * under them; the page scrolls down to the news */
+                float target = 0;
+                if (game_post >= (int)feed_n) game_post = feed_n ? (int)feed_n - 1 : 0;
+                if (!feed_n) game_row = 0;
+                if (game_row == 1) {
+                    int top = POSTS_Y + game_post * POST_PITCH;
+                    target = game_scroll_to;
+                    if (top + POST_H - target > SH - 72) target = (float)(top + POST_H - (SH - 72));
+                    if (top - target < 110) target = (float)(top - 110);
+                    if (target < 0) target = 0;
+                }
+                game_scroll_to = target;
+                game_scroll += (target - game_scroll) * 0.28f;
+                if (fabsf(target - game_scroll) < 0.5f) game_scroll = target;
+                oy = -(int)game_scroll;
+                backdrop(game.app_id, 255);
+                ramp(0, 120 + oy, SW, 160, C_BG, 1, 0);
+                fill(0, 280 + oy, SW, SH - 280 - oy, C_BG);
+                shadow(60, 80 + oy, 120, 180, 14, 170);
+                tile(&game, 60, 80 + oy, 120, 180, 0, &dl);
+                text(f_title, 204, 120 + oy, C_TEXT, AL_LEFT, SW - 264, "%s", game.name);
+            } else {
+                backdrop(game.app_id, 255);
+                ramp(0, 0, 1000, SH, (SDL_Color){10, 12, 16, 235}, 0, 1);
+                top_bar("Properties", 0, dl_name, &dl);
+                shadow(70, 104, 300, 450, 24, 170);
+                tile(&game, 70, 104, 300, 450, 0, &dl);
+                text(f_title, x0, 98, C_TEXT, AL_LEFT, 820, "%s", game.name);
+            }
+
+            if (screen == S_GAME) {
+                /* what can be done now */
+                if (removing) {
+                } else if (active) { acts[nact++] = A_PAUSE; acts[nact++] = A_DELETE_DL; }
+                else if (stopped) { if (!dl.stuck) acts[nact++] = A_RESUME; acts[nact++] = A_RESTART; acts[nact++] = A_DELETE_DL; }
+                else if (installed) { acts[nact++] = A_PLAY; acts[nact++] = A_PROPS; acts[nact++] = A_VERIFY; acts[nact++] = A_UNINSTALL; }
+                else if (ready && av.windows) { acts[nact++] = partial ? A_RESUME_DL : A_INSTALL; if (partial) acts[nact++] = A_DELETE_DL; }
+                if (!removing) acts[nact++] = A_NEWS;
+                for (sig = nact, k = 0; k < nact; ++k) sig = sig * 11 + acts[k];
+                if (sig != act_sig) { act_sig = sig; act_sel = 0; }
+                if (act_sel >= nact) act_sel = nact ? nact - 1 : 0;
+
+                /* chips */
+                x = 204;
+                if (ready) x += chip(x, 178 + oy, av.windows ? "Windows version" : "No Windows version", av.windows ? C_GOOD : C_WARN) + 10;
+                x += chip(x, 178 + oy, installed ? "Installed" : active ? "Downloading" : (stopped || partial) ? "Paused" : "Not installed",
+                          installed ? C_GOOD : active ? C_ACCENT : (stopped || partial) ? C_WARN : C_DIM) + 10;
+                if (game.shared) x += chip(x, 178 + oy, "Steam Family", C_DIM) + 10;
+                chip(x, 178 + oy, game.app_id == QUAKE3_APP ? "First test game" : "Starts with Autorun", C_ACCENT);
+
+                /* numbers */
+                human(freeb, b);
+                if (installed) {
+                    const char *base = exe[0] ? strrchr(exe, '/') : NULL;
+                    human(size_on_sd, a);
+                    stat_col(800, 370 + oy, "Size on SD card", size_on_sd ? a : "Unknown");
+                    stat_col(800, 430 + oy, "Free space", b);
+                    stat_col(800, 490 + oy, "Program", base ? base + 1 : "None found");
+                } else {
+                    human(av.size, a);
+                    stat_col(800, 370 + oy, "Download size", ready && av.windows ? a : "...");
+                    stat_col(800, 430 + oy, "Free space", b);
+                    if (active || stopped) snprintf(c, sizeof(c), "%d%%", pct(&dl));
+                    stat_col(800, 490 + oy, active || stopped ? "Downloaded" : "Status", active || stopped ? c : partial ? "Partly downloaded" : "Not installed");
+                }
+
+                /* buttons */
+                fill(0, 272 + oy, SW, 84, (SDL_Color){255, 255, 255, 8});
+                x = 60;
+                for (k = 0; k < nact; ++k)
+                    x += focus_pill(H_ACT + k, x, 286 + oy, act_label[acts[k]], game_row == 0 && k == act_sel, k ? 0 : acts[0] == A_PLAY ? 2 : 1) + 16;
+
+                /* the panel under the buttons */
+                y = 370 + oy;
+                rrect(px, y, pw, 220, 20, C_PANEL);
+                y += 22;
+                if (removing) {
+                    spinner(px + 44, y + 18, 14);
+                    text(f_big, px + 76, y, C_WARN, AL_LEFT, 0, "Uninstalling");
+                } else if (active || stopped || (mine && dl.state == STEAM_DOWNLOAD_CLEANING)) {
+                    double frac = dl.total ? (double)dl.downloaded / dl.total : 0;
+                    human(dl.downloaded, a); human(dl.total, b); human((uint64_t)dl.bytes_per_second, c);
+                    text(f_big, px + 24, y, active ? C_ACCENT : C_WARN, AL_LEFT, 0, "%s", download_state_name(dl.state));
+                    if (dl.state == STEAM_DOWNLOAD_FILES) text(f_mid, px + pw - 24, y + 4, C_TEXT, AL_RIGHT, 0, "%s/s", c);
+                    progress(px + 24, y + 50, pw - 48, 12, frac, active ? C_ACCENT : C_WARN);
+                    text(f_small, px + 24, y + 74, C_DIM, AL_LEFT, 0, "%s of %s", a, b);
+                    text(f_small, px + pw - 24, y + 74, C_DIM, AL_RIGHT, 0, "%d%%", (int)(frac * 100));
+                    if (dl.file[0] && active) text(f_tiny, px + 24, y + 110, C_FAINT, AL_LEFT, pw - 48, "%s", dl.file);
+                    if (stopped && dl.error != 3107) text_wrap(f_small, px + 24, y + 110, C_BAD, pw - 48, "%s", download_error(dl.error));
+                    else if (stopped) text(f_small, px + 24, y + 110, C_DIM, AL_LEFT, 0, "Paused. What's downloaded is kept.");
+                } else if (installed) {
+                    int ny;
+                    text(f_big, px + 24, y, C_GOOD, AL_LEFT, 0, "Ready to play");
+                    text(f_tiny, px + 24, y + 40, C_FAINT, AL_LEFT, pw - 48, "%s", dir);
+                    ny = y + 72;
+                    if (!exe[0]) note(px + 24, &ny, C_WARN, pw - 48, "No program to start was found. Pick one in Properties.");
+                    else if (steamapi == STEAM_API_REQUIRED) note(px + 24, &ny, C_WARN, pw - 48, "This game needs the Steam client to start, so it probably won't run here.");
+                    else if (steamapi == STEAM_API_OPTIONAL) note(px + 24, &ny, C_DIM, pw - 48, "This game ships Steam's library but doesn't need it to start. It may still look for Steam.");
+                    if (!runtime) note(px + 24, &ny, C_BAD, pw - 48, "Autorun isn't installed yet. Press Play to set it up.");
+                    if (!full_memory()) note(px + 24, &ny, C_WARN, pw - 48, "Applet mode gives games less memory. Open this app by holding R while starting a game.");
+                    if (ny == y + 72) note(px + 24, &ny, C_GOOD, pw - 48, game.app_id == QUAKE3_APP ? "Starts the Windows version through Autorun at 1280x720." : "Starts through Autorun.");
+                } else if (partial) {
+                    text(f_big, px + 24, y, C_WARN, AL_LEFT, 0, "Partly downloaded");
+                    text_wrap(f_small, px + 24, y + 46, C_DIM, pw - 48, "Choose Resume download to carry on. What's already downloaded is kept and checked.");
+                } else if (mine && dl.state == STEAM_DOWNLOAD_COMPLETE) {
+                    text(f_big, px + 24, y, C_GOOD, AL_LEFT, 0, "Installed");
+                } else if (av.app_id != game.app_id || av.state == 1) {
+                    spinner(px + 44, y + 18, 14);
+                    text(f_big, px + 76, y, C_TEXT, AL_LEFT, 0, "Checking with Steam");
+                } else if (av.state == 3) {
+                    text_wrap(f_mid, px + 24, y, C_BAD, pw - 48, "Couldn't get this game's details from Steam (error %u).", av.error);
+                } else if (!av.windows) {
+                    text_wrap(f_mid, px + 24, y, C_WARN, pw - 48, "Steam has no Windows version of this game for your account. Autorun only runs Windows games.");
+                } else {
+                    text(f_big, px + 24, y, C_TEXT, AL_LEFT, 0, "Not installed");
+                    text_wrap(f_small, px + 24, y + 46, C_DIM, pw - 48, "Install downloads it from Steam to the SD card. Then press Play to start it with Autorun.");
+                }
+                if (rv.app_id == game.app_id && rv.error && !rv.busy) text(f_small, px + 24, 560 + oy, C_BAD, AL_LEFT, 0, "Uninstall failed (error %u).", rv.error);
+                text_wrap(f_tiny, 800, 552 + oy, C_FAINT, 420, "No Steam Workshop: Workshop mods need the Steam client.");
+
+                /* the game's updates and news */
+                text(f_bold, 60, POSTS_Y - 36 + oy, game_row == 1 ? C_TEXT : C_DIM, AL_LEFT, 0, "Updates and news");
+                if (feed_n) {
+                    for (k = 0; k < (int)feed_n; ++k) {
+                        int py = POSTS_Y + k * POST_PITCH + oy;
+                        if (py + POST_H < 70 || py > SH - 62) continue;
+                        post_row(H_NEWS + k, feed + k, 60, py, SW - 120, POST_H, game_row == 1 && k == game_post);
+                    }
+                } else if (feed_state == NEWS_FAILED) {
+                    text(f_small, 60, POSTS_Y + oy, C_DIM, AL_LEFT, 0, "Couldn't get news from Steam. Check the internet connection.");
+                } else if (feed_state == NEWS_READY) {
+                    text(f_small, 60, POSTS_Y + oy, C_DIM, AL_LEFT, 0, "Steam has no posts for this game.");
+                } else {
+                    spinner(80, POSTS_Y + 14 + oy, 14);
+                    text(f_small, 108, POSTS_Y + 14 + oy - TTF_FontHeight(f_small) / 2, C_DIM, AL_LEFT, 0, "Getting news");
+                }
+                if (oy < 0) fill(0, 0, SW, 76, C_BG);
+                top_bar("", 1, dl_name, &dl);
+                {
+                    static const char *const h[] = {"B", "Back", "-", "Menu", "+", "Exit", "A", "Select"};
+                    static const char *const h2[] = {"B", "Top", "-", "Menu", "+", "Exit", "A", "Read"};
+                    hint_bar(game_row ? h2 : h, game_row || nact ? 4 : 3);
+                }
+
+                /* input */
+                if (tap >= H_ACT && tap < H_ACT + nact) { game_row = 0; act_sel = tap - H_ACT; down |= HidNpadButton_A; }
+                if (tap >= H_NEWS && tap < H_NEWS + (int)feed_n) {
+                    if (game_row == 1 && tap - H_NEWS == game_post) down |= HidNpadButton_A;
+                    else { game_row = 1; game_post = tap - H_NEWS; }
+                }
+                if (game_row == 1) {
+                    if (down & HidNpadButton_AnyUp) { if (game_post > 0) --game_post; else game_row = 0; }
+                    if ((down & HidNpadButton_AnyDown) && game_post + 1 < (int)feed_n) ++game_post;
+                    if (down & HidNpadButton_B) game_row = 0;
+                    else if ((down & HidNpadButton_A) && game_post < (int)feed_n) {
+                        article = feed[game_post];
+                        news_app = game.app_id;
+                        art_scroll = art_scroll_to = 0;
+                        art_h = 0;
+                        article_back = S_GAME;
+                        screen = S_ARTICLE;
+                    }
+                    down &= ~(u64)(HidNpadButton_A | HidNpadButton_B);
+                } else if ((down & HidNpadButton_AnyDown) && feed_n) { game_row = 1; game_post = 0; down &= ~(u64)HidNpadButton_A; }
+                if ((down & HidNpadButton_AnyLeft) && act_sel > 0 && game_row == 0) --act_sel;
+                if ((down & HidNpadButton_AnyRight) && act_sel + 1 < nact && game_row == 0) ++act_sel;
+                if (down & HidNpadButton_B) screen = game_back;
+                else if ((down & HidNpadButton_A) && nact) {
+                    switch (acts[act_sel]) {
+                    case A_PAUSE: steam_provider_pause_download(p); break;
+                    case A_DELETE_DL: confirm = C_DELETE_DL; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; break;
+                    case A_RESUME:
+                        if (!dl.stuck && steam_provider_install(p, game.app_id)) snprintf(dl_name, sizeof(dl_name), "%s", game.name);
+                        break;
+                    case A_RESTART: steam_provider_restart_download(p); break;
+                    case A_PROPS: prop_sel = 0; screen = S_PROPS; break;
+                    case A_VERIFY: confirm = C_VERIFY; back = S_GAME; screen = S_CONFIRM; dlg_sel = 1; break;
+                    case A_UNINSTALL: confirm = C_UNINSTALL; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; break;
+                    case A_NEWS: news_app = game.app_id; news_sel = 0; news_scroll = news_scroll_to = 0; news_back = S_GAME; screen = S_NEWS; break;
+                    case A_PLAY:
+                        if (ar.job != AUTORUN_IDLE) {
+                            snprintf(toast, sizeof(toast), "Wait for the Autorun setup to finish.");
+                            toast_until = now + 5000;
+                        } else if (!runtime || ar.recovery) {
+                            ar_back = S_GAME;
+                            screen = S_AUTORUN;
+                            ar_sel = 0;
+                        } else if (!exe[0]) {
+                            prop_sel = 1;
+                            screen = S_PROPS;
+                            snprintf(toast, sizeof(toast), "No program to start was found. Choose one here.");
+                            toast_until = now + 5000;
+                        } else {
+                            char why[256] = "";
+                            /* Quake III: a 720p preset, written only when the game has none. */
+                            if (game.app_id == QUAKE3_APP) {
+                                const char *base = strrchr(exe, '/');
+                                char cur[256];
+                                read_args(exe, cur);
+                                if (base && !strcasecmp(base + 1, "quake3.exe") && !cur[0]) write_args(exe, QUAKE3_ARGS);
+                            }
+                            snprintf(launch_exe, sizeof(launch_exe), "%s", exe);
+                            if (steamapi == STEAM_API_REQUIRED) { confirm = C_LAUNCH_STEAMAPI; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; }
+                            else if (launch(exe, why, sizeof(why))) { recent_add(game.app_id); quit = 1; }
+                            if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
+                        }
+                        break;
+                    case A_INSTALL:
+                    case A_RESUME_DL:
+                        if (!partial && av.size && freeb && av.size > freeb) { confirm = C_INSTALL_LOW; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; }
+                        else if (steam_provider_install(p, game.app_id)) snprintf(dl_name, sizeof(dl_name), "%s", game.name);
+                        else { snprintf(toast, sizeof(toast), "Another download or removal is running. Wait for it to finish."); toast_until = now + 5000; }
+                        break;
+                    }
+                }
+            } else if (screen == S_PROPS) {
+                static const char *const rows[] = {"Edit launch options", "Choose the program to start", "Clear launch options", "Performance"};
+                size_t dl_len = strlen(dir);
+                if (info.args_at != info.at) { read_args(exe, info.args); info.args_at = info.at; }
+                text(f_big, x0, 156, C_ACCENT, AL_LEFT, 0, "Properties");
+                rrect(x0, 204, 820, 176, 20, (SDL_Color){0, 0, 0, 110});
+                human(size_on_sd, a);
+                {
+                    const char *labels[] = {"Size on SD card", "Folder", "Program", "Launch options"};
+                    const char *values[4];
+                    values[0] = size_on_sd ? a : "Unknown";
+                    values[1] = dir;
+                    values[2] = exe[0] && strlen(exe) > dl_len ? exe + dl_len + 1 : "None found";
+                    values[3] = info.args[0] ? info.args : "None";
+                    for (k = 0; k < 4; ++k) {
+                        text(f_small, x0 + 24, 222 + k * 38, C_DIM, AL_LEFT, 0, "%s", labels[k]);
+                        text(f_small, x0 + 230, 222 + k * 38, C_TEXT, AL_LEFT, 566, "%s", values[k]);
+                    }
+                }
+                for (k = 0; k < 4; ++k)
+                    list_row(H_ROW + k, x0, 396 + k * 60, 820,
+                             (k == 2 && game.app_id == QUAKE3_APP) ? "Reset launch options to the 720p Quake III preset" : rows[k],
+                             (size_t)k == prop_sel, k == 1 || k == 3 ? ">" : "", C_DIM);
+                text_wrap(f_tiny, x0, 636, C_FAINT, 820, "Launch options are saved beside the program as <name>.args.txt for Autorun.");
+                {
+                    static const char *const h[] = {"B", "Back", "A", "Select"};
+                    hint_bar(h, 2);
+                }
+                if (tap >= H_ROW && tap < H_ROW + 4) { prop_sel = (size_t)(tap - H_ROW); down |= HidNpadButton_A; }
+                if ((down & HidNpadButton_AnyDown) && prop_sel < 3) ++prop_sel;
+                if ((down & HidNpadButton_AnyUp) && prop_sel > 0) --prop_sel;
+                if (down & HidNpadButton_B) screen = S_GAME;
+                else if (down & HidNpadButton_A) {
+                    if (prop_sel == 0 && exe[0]) {
+                        char nw[256];
+                        snprintf(nw, sizeof(nw), "%s", info.args);
+                        if (keyboard("Launch options", info.args, nw, sizeof(nw)) && !write_args(exe, nw)) {
+                            snprintf(toast, sizeof(toast), "Couldn't save the launch options."); toast_until = now + 5000;
+                        }
+                    } else if (prop_sel == 1) {
+                        exe_count = 0;
+                        find_exes(dir, 0);
+                        exe_sel = 0;
+                        screen = S_EXES;
+                    } else if (prop_sel == 2 && exe[0]) {
+                        write_args(exe, game.app_id == QUAKE3_APP ? QUAKE3_ARGS : "");
+                    } else if (prop_sel == 3) {
+                        if (!exe[0]) {
+                            snprintf(toast, sizeof(toast), "Choose the program to start first."); toast_until = now + 5000;
+                        } else { perf_sel = 0; perf_loaded = 0; screen = S_PERF; }
+                    }
+                }
+            } else if (screen == S_PERF) {
+                char why[200] = "";
+                int dxvk_ok, cx = x0 + 420, focus;
+                if (!perf_loaded) {
+                    perf_preset = preset_of(exe);
+                    perf_dxvk = uses_dxvk(exe);
+                    perf_arch = pe_machine(exe);
+                    perf_loaded = 1;
+                }
+                dxvk_ok = perf_arch == 64 ? is_dir(ROOT "/drive_c/dxvk64") : perf_arch == 32 ? is_dir(ROOT "/drive_c/dxvk") : 0;
+                text(f_big, x0, 156, C_ACCENT, AL_LEFT, 0, "Performance");
+                text(f_bold, x0, 204, C_DIM, AL_LEFT, 0, "Speed preset");
+                text(f_bold, cx, 204, C_DIM, AL_LEFT, 0, "Graphics");
+                for (k = 0; k < PRESET_COUNT; ++k)
+                    list_row(H_ROW + k, x0, 240 + k * 60, 400, presets[k].name, (size_t)k == perf_sel,
+                             k == perf_preset ? "In use" : "", C_GOOD);
+                list_row(H_ROW + PRESET_COUNT, cx, 240, 400, "Wine Direct3D", perf_sel == (size_t)PRESET_COUNT,
+                         perf_dxvk == 0 ? "In use" : "", C_GOOD);
+                list_row(H_ROW + PRESET_COUNT + 1, cx, 300, 400, "DXVK (Vulkan)", perf_sel == (size_t)PRESET_COUNT + 1,
+                         perf_dxvk == 1 ? "In use" : !dxvk_ok ? "Not installed" : "", perf_dxvk == 1 ? C_GOOD : C_WARN);
+                {
+                    const char *about;
+                    int y = 380;
+                    focus = (int)perf_sel;
+                    if (focus < PRESET_COUNT) about = presets[focus].about;
+                    else if (focus == PRESET_COUNT) about = "Autorun's default. Works with the most games.";
+                    else about = dxvk_ok ? "Draws Direct3D 8 to 11 through Vulkan. Often faster in 3D games, but not always. Try both."
+                                         : "Autorun's DXVK files aren't on the SD card. Update Autorun's Windows DLLs first.";
+                    rrect(cx, y, 400, 214, 18, (SDL_Color){0, 0, 0, 110});
+                    text_wrap(f_small, cx + 20, y + 18, C_TEXT, 360, "%s", about);
+                    if (perf_preset == -1) text_wrap(f_tiny, cx + 20, y + 150, C_WARN, 360, "This game has its own Box64 settings. Picking a preset keeps them as .box64.txt.old.");
+                    else if (perf_preset == -2 || perf_dxvk < 0) text_wrap(f_tiny, cx + 20, y + 150, C_WARN, 360, "Some of this game's settings files couldn't be read.");
+                }
+                text_wrap(f_tiny, x0, 612, C_FAINT, 820, "Untested on a real Switch. Presets apply when Autorun runs the game with Box64, not FEX. Saved beside the program as <name>.box64.txt and <name>.wine-nx.txt.");
+                {
+                    static const char *const h[] = {"B", "Back", "A", "Use"};
+                    hint_bar(h, 2);
+                }
+                if (tap >= H_ROW && tap < H_ROW + PRESET_COUNT + 2) { perf_sel = (size_t)(tap - H_ROW); down |= HidNpadButton_A; }
+                if (down & HidNpadButton_AnyDown) {
+                    if (perf_sel + 1 < (size_t)PRESET_COUNT || perf_sel == (size_t)PRESET_COUNT) ++perf_sel;
+                }
+                if (down & HidNpadButton_AnyUp) {
+                    if ((perf_sel > 0 && perf_sel < (size_t)PRESET_COUNT) || perf_sel == (size_t)PRESET_COUNT + 1) --perf_sel;
+                }
+                if ((down & HidNpadButton_AnyRight) && perf_sel < (size_t)PRESET_COUNT) perf_sel = PRESET_COUNT + (perf_sel ? 1 : 0);
+                if ((down & HidNpadButton_AnyLeft) && perf_sel >= (size_t)PRESET_COUNT) perf_sel = perf_sel - PRESET_COUNT;
+                if (down & HidNpadButton_B) screen = S_PROPS;
+                else if (down & HidNpadButton_A) {
+                    if (perf_sel < (size_t)PRESET_COUNT) {
+                        if (set_preset(exe, (int)perf_sel, why, sizeof(why)) && !why[0])
+                            snprintf(why, sizeof(why), "%s is set. It's used the next time the game starts.", presets[perf_sel].name);
+                    } else {
+                        int on = perf_sel == (size_t)PRESET_COUNT + 1;
+                        if (on && !dxvk_ok) snprintf(why, sizeof(why), "DXVK isn't installed. Update Autorun's Windows DLLs first.");
+                        else if (!set_dxvk(exe, on)) snprintf(why, sizeof(why), "Couldn't save the graphics choice.");
+                        else snprintf(why, sizeof(why), "%s is set. It's used the next time the game starts.", on ? "DXVK" : "Wine Direct3D");
+                    }
+                    perf_loaded = 0;
+                    if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 5000; }
+                }
+            } else { /* S_EXES */
+                size_t first, dl_len = strlen(dir);
+                text(f_big, x0, 156, C_ACCENT, AL_LEFT, 0, "Choose the program to start");
+                if (!exe_count) text(f_mid, x0, 220, C_WARN, AL_LEFT, 0, "No .exe files were found in the game folder.");
+                first = exe_sel >= 6 ? exe_sel - 5 : 0;
+                for (i = first; i < (size_t)exe_count && i < first + 6; ++i)
+                    list_row(H_ROW + (int)(i - first), x0, 208 + (int)(i - first) * 66, 820,
+                             strlen(exes[i]) > dl_len ? exes[i] + dl_len + 1 : exes[i], i == exe_sel,
+                             strcmp(exes[i], exe) ? "" : "In use", C_GOOD);
+                {
+                    static const char *const h[] = {"B", "Back", "A", "Use this one"};
+                    hint_bar(h, 2);
+                }
+                if (tap >= H_ROW && tap < H_ROW + 6 && first + (size_t)(tap - H_ROW) < (size_t)exe_count) {
+                    exe_sel = first + (size_t)(tap - H_ROW);
+                    down |= HidNpadButton_A;
+                }
+                if ((down & HidNpadButton_AnyDown) && exe_sel + 1 < (size_t)exe_count) ++exe_sel;
+                if ((down & HidNpadButton_AnyUp) && exe_sel > 0) --exe_sel;
+                if (down & HidNpadButton_B) screen = S_PROPS;
+                else if ((down & HidNpadButton_A) && exe_count) {
+                    if (!steam_install_select_executable(ROOT, game.app_id, exes[exe_sel])) { snprintf(toast, sizeof(toast), "Couldn't save that choice."); toast_until = now + 5000; }
+                    screen = S_PROPS;
+                }
+            }
+            if ((down & HidNpadButton_Plus) && screen != S_CONFIRM) {
+                if (active) { confirm = C_EXIT_DL; back = screen; screen = S_CONFIRM; dlg_sel = 0; }
+                else quit = 1;
+            }
+        }
+
+        /* Files are being swapped in: leaving now would only mean a rollback
+         * at the next start, so it waits. */
+        if (quit && su.committing) {
+            quit = 0;
+            snprintf(toast, sizeof(toast), "SteamNX is putting the new version in place. It takes a moment.");
+            toast_until = now + 4000;
+        }
+        if (quit && ar.committing) {
+            quit = 0;
+            snprintf(toast, sizeof(toast), "Autorun is being installed. Don't turn off the Switch; it takes a moment.");
+            toast_until = now + 4000;
+        }
+        if (menu_open) {
+            static const char *const h[] = {"B", "Close", "A", "Select"};
+            menu_anim += (1 - menu_anim) * 0.35f;
+            if (menu_anim > 0.99f) menu_anim = 1;
+            menu_draw(menu_anim, menu_sel);
+            hint_bar(h, 2);
+        } else menu_anim = 0;
+        if (down) info.at = now - 2000; /* look at the SD card again after any button */
+        if (toast[0] && (Sint32)(toast_until - now) > 0) toast_draw(toast);
+        covers_want(want, (const char (*)[41])want_icon, nwant);
+#undef WANT
+        if ((int)screen != log_screen) { log_screen = (int)screen; steplog("main: screen %d", log_screen); }
+        SDL_RenderPresent(ren);
+        steplog_once("main: first frame shown");
+    }
+
+    steplog("main: closing");
+    self_update_stop(); /* a download is cancelled; a swap of the files finishes first */
+    autorun_setup_stop(); /* a download is cancelled; an install is never left half done */
+    /* Stops the Steam thread; a running download keeps what it verified. */
+    steam_provider_destroy(p);
+    covers_stop();
+    news_stop();
+    ui_quit();
+    free(lib);
+    free(tab_list[0]);
+    free(tab_list[1]);
+    TTF_Quit();
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    curl_global_cleanup();
+    if (sys.nifm) nifmExit();
+    if (sys.psm) psmExit();
+    plExit();
+    socketExit();
+    return 0;
+}
