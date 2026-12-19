@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SRC="$HERE/../source"
 OUT="$HERE/../screenshots"
 RUN=$(mktemp -d)
-cc -std=gnu11 -O1 -Wall -Wextra ${CFLAGS_EXTRA:-} -DCOVERS_OFFLINE -DSTEAMNX_VERSION=\"1.0.0-beta\" -I"$HERE" -I"$SRC" -I"$SRC/steam" \
+cc -std=gnu11 -O1 -Wall -Wextra ${CFLAGS_EXTRA:-} -DCOVERS_OFFLINE -DSTEAMNX_VERSION=\"1.0.0-beta.2\" -I"$HERE" -I"$SRC" -I"$SRC/steam" \
    "$SRC/main.c" "$SRC/ui.c" "$SRC/covers.c" "$SRC/pe_scan.c" "$HERE/preview.c" "$SRC/qrcodegen.c" "$SRC/steplog.c" \
    $(pkg-config --cflags --libs sdl2 SDL2_ttf SDL2_image) -lm -o "$RUN/preview"
 python3 -I "$HERE/sample-art.py" "$RUN/sdmc:/switch/wine/steam/covers"

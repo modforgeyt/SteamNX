@@ -44,7 +44,7 @@ DATA		:=	data
 INCLUDES	:=	source source/steam
 APP_TITLE	:=	SteamNX
 APP_AUTHOR	:=	Modforge
-APP_VERSION := 1.0.0-beta
+APP_VERSION := 1.0.0-beta.2
 #ROMFS	:=	romfs
 
 #---------------------------------------------------------------------------------

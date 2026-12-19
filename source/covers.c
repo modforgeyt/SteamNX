@@ -452,6 +452,7 @@ static int worker(void *unused)
             memcpy(icon, e->icon, sizeof(icon));
             e->state = E_LOADING;
             SDL_UnlockMutex(mu);
+            steplog_once("covers: worker took game %u", (unsigned)app);
             load(app, icon, &kind, &tile, &back, &retry);
             SDL_LockMutex(mu);
             /* A loading entry is never reused, so e is still this game. */

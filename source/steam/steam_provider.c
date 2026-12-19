@@ -1,4 +1,5 @@
 #include "steam_provider.h"
+#include <stdio.h>
 #include "steplog.h"
 #include "steam_auth.h"
 #include "steam_cm.h"
@@ -24,6 +25,7 @@ struct steam_provider {
     uint32_t fail_app,restart_app;uint64_t fail_downloaded;unsigned int fail_count;char restart_language[32];
     char language[32], install_language[32];
     int language_inherited;
+    int skip_license_scan; /* the last scan didn't finish: SteamNX stopped during it */
     unsigned int concurrency;
     uint32_t inspect_app, remove_app;
     struct steam_app_view app_view;
@@ -289,9 +291,20 @@ authenticated:
                 copy.games=malloc((copy.count?copy.count:1)*sizeof(*copy.games));
                 if(copy.games&&copy.count)memcpy(copy.games,p->library.games,copy.count*sizeof(*copy.games));
                 SDL_UnlockMutex(p->mutex);
+                char marker[300]="";int skip;FILE *mf;
+                if(p->root[0])snprintf(marker,sizeof(marker),"%s/steam/license-scan.running",p->root);
+                SDL_LockMutex(p->mutex);skip=p->skip_license_scan;p->skip_license_scan=0;SDL_UnlockMutex(p->mutex);
                 if(!copy.games)lr.error=3401;
-                else if(!steam_cm_licenses(cm,5000,&licenses,&licenses_size))lr.error=steam_cm_error(cm)?2000+steam_cm_error(cm):3405;
-                else lr=steam_licenses_extend(&lb,licenses,licenses_size,&copy,cache,license_tick,p);
+                else if(skip){lr.error=3406;steplog("steam: license scan skipped, it didn't finish last time");}
+                else {
+                    /* Left on the card only if SteamNX stops during the scan, so
+                     * the next start skips it once instead of stopping again. */
+                    if(marker[0]&&(mf=fopen(marker,"w")))fclose(mf);
+                    steplog("steam: waiting for license list");
+                    if(!steam_cm_licenses(cm,5000,&licenses,&licenses_size))lr.error=steam_cm_error(cm)?2000+steam_cm_error(cm):3405;
+                    else {steplog("steam: license list %u bytes",(unsigned)licenses_size);lr=steam_licenses_extend(&lb,licenses,licenses_size,&copy,cache,license_tick,p);}
+                    if(marker[0])remove(marker);
+                }
                 steplog("steam: license scan error %u added %u",lr.error,(unsigned)lr.added);
                 if(licenses){steam_secret_clear(licenses,licenses_size);free(licenses);}
                 job=lb.job;
@@ -562,7 +575,9 @@ int steam_provider_set_root(struct steam_provider *p,const char *root)
     if(!p->root[0]&&p->thread){SDL_UnlockMutex(p->mutex);return 0;}
     if(p->root[0]&&strcmp(p->root,root)){SDL_UnlockMutex(p->mutex);return 0;}
     int start=!p->root[0];
-    if(start){strcpy(p->root,root);p->language_inherited=steam_settings_load(root,p->language)!=1;p->concurrency=steam_settings_concurrency(root);p->vault.present=steam_session_present(root);p->vault.automatic=steam_session_automatic(root);}
+    if(start){char marker[300];
+        if((size_t)snprintf(marker,sizeof(marker),"%s/steam/license-scan.running",root)<sizeof(marker)&&!remove(marker))p->skip_license_scan=1;
+        strcpy(p->root,root);p->language_inherited=steam_settings_load(root,p->language)!=1;p->concurrency=steam_settings_concurrency(root);p->vault.present=steam_session_present(root);p->vault.automatic=steam_session_automatic(root);}
     SDL_UnlockMutex(p->mutex);
     if(start&&p->vault.automatic)steam_provider_resume_session(p);
     return 1;

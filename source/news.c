@@ -434,6 +434,7 @@ static int worker(void *u)
         if (!app) { SDL_CondWaitTimeout(cv, mu, 1000); continue; }
         SDL_UnlockMutex(mu);
         memset(got, 0, sizeof(got));
+        steplog_once("news: worker took game %u", (unsigned)app);
         n = fetch(app, got, &r);
         SDL_LockMutex(mu);
         if ((s = find(app))) {

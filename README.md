@@ -5,7 +5,7 @@ Linux). Sign in with the Steam app on your phone by QR code, see your library,
 download your own games straight from Steam to the SD card, and start Windows
 games through Autorun (formerly Wine-NX).
 
-SteamNX 1.0.0 beta, by Modforge, looks and works like a handheld game console's own menus: a
+SteamNX 1.0.0 beta 2, by Modforge, looks and works like a handheld game console's own menus: a
 **Home** screen with a shelf of your recent games and news for them, a side
 menu, a **Library** grid with **Installed** and **Not installed** tabs, and a
 game page with the game's art, a Play button and the game's updates and news
@@ -97,6 +97,11 @@ for free) and adds any games and apps that list left out, with a
   not shown as games.
 - If Steam doesn't answer for some apps, the top line says how many and
   **ZR** tries again.
+- If SteamNX stops while it is finding games, the next start skips that
+  step once (the top line says so) and **ZR** tries it again. The marker for
+  this is `sdmc:/switch/wine/steam/license-scan.running`.
+- The library count includes games your Steam Family shares with you, so
+  it can be much higher than the number of games you own yourself.
 - What kind each app is (game, DLC...) is remembered in
   `sdmc:/switch/wine/steam/app-kinds.txt` (app numbers and names only) so
   later starts are quick. Delete it to check again.

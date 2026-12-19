@@ -1,6 +1,7 @@
 /* SteamNX - every game the account owns, from its licenses. See steam_licenses.h.
  * Copyright (C) 2026 Modforge (SteamNX). LGPL-2.1-or-later, see LICENSE-LGPL-2.1. */
 #include "steam_licenses.h"
+#include "steplog.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -370,6 +371,7 @@ struct steam_licenses_result steam_licenses_extend(struct steam_backend *b, cons
     int stopped = 0;
     if (!packages || !g.apps) { res.error = 3401; goto out; }
     count = steam_licenses_parse(list, list_size, (uint32_t)(b->account & 0xffffffffu), packages, STEAM_LICENSES_MAX);
+    steplog("licenses: %ld usable of %u bytes", count, (unsigned)list_size);
     if (count < 0) { res.error = 3402; goto out; }
     /* Apps of each package, in batches. */
     for (i = 0; i < (size_t)count && !stopped; i += PACKAGE_BATCH) {
@@ -382,6 +384,7 @@ struct steam_licenses_result steam_licenses_extend(struct steam_backend *b, cons
             steam_wire_bytes(&w, 1, one, p.size);
             steam_secret_clear(one, sizeof(one));
         }
+        steplog("licenses: asking for packages %u-%u", (unsigned)i, (unsigned)j);
         if (w.failed || !steam_cm_request_parts(b->cm, 8903, b->account, b->session, ++b->job, body, w.size, package_part, &g)) {
             steam_secret_clear(body, sizeof(body));
             res.error = 2000 + steam_cm_error(b->cm);
@@ -389,6 +392,7 @@ struct steam_licenses_result steam_licenses_extend(struct steam_backend *b, cons
             goto out;
         }
         steam_secret_clear(body, sizeof(body));
+        steplog("licenses: packages answered, %u apps so far%s", (unsigned)g.n, g.bad ? ", some unreadable" : "");
         if (more && !more(context)) stopped = 1;
     }
     qsort(g.apps, g.n, sizeof(*g.apps), by_u32);
@@ -412,6 +416,7 @@ struct steam_licenses_result steam_licenses_extend(struct steam_backend *b, cons
         struct kinds k = {&cache, 0};
         size_t wanted = 0;
         for (i = 0; i < ask_n; ++i) if (ask[i]) ask[wanted++] = ask[i];
+        steplog("licenses: %u apps, %u not in the library, %u to look up", (unsigned)unique, (unsigned)ask_n, (unsigned)wanted);
         for (i = 0; i < wanted && !stopped; i += APP_BATCH) {
             struct steam_wire_writer w = {body, sizeof(body), 0, 0};
             size_t before = cache.n;
@@ -421,6 +426,7 @@ struct steam_licenses_result steam_licenses_extend(struct steam_backend *b, cons
                 steam_wire_uint(&p, 1, ask[j]);
                 steam_wire_bytes(&w, 2, one, p.size);
             }
+            if (i % (APP_BATCH * 8) == 0) steplog("licenses: looking up apps %u of %u", (unsigned)i, (unsigned)wanted);
             if (w.failed || !steam_cm_request_parts(b->cm, 8903, b->account, b->session, ++b->job, body, w.size, app_part, &k)) {
                 res.error = 2000 + steam_cm_error(b->cm);
                 if (!res.error || res.error == 2000) res.error = 3404;
@@ -431,6 +437,7 @@ struct steam_licenses_result steam_licenses_extend(struct steam_backend *b, cons
             if (more && !more(context)) stopped = 1;
         }
     }
+    steplog("licenses: lookups done, error %u", res.error);
     cache_save(&cache, cache_path);
     if (res.error) goto out;
     /* An app the account owns itself is no longer a family loan. */
@@ -455,6 +462,7 @@ struct steam_licenses_result steam_licenses_extend(struct steam_backend *b, cons
     lib->games = games;
     lib->count = used;
     games = NULL;
+    steplog("licenses: library now %u games, %u added", (unsigned)used, res.added);
 out:
     if (res.error && lib->count) qsort(lib->games, lib->count, sizeof(*lib->games), by_name);
     if (packages) steam_secret_clear(packages, STEAM_LICENSES_MAX * sizeof(*packages));

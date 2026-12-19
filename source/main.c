@@ -1093,6 +1093,7 @@ int main(int argc, char **argv)
     int log_st = -1, log_lv = -1, log_scan = -1, log_save = -1, log_screen = -1, log_ar = -1, log_su = -1;
     unsigned log_err = 0, log_lverr = 0;
     size_t log_count = (size_t)-1;
+    Uint32 log_alive = 0;
     (void)argc;
 
     mkdir("sdmc:/switch", 0777);
@@ -1192,6 +1193,7 @@ int main(int argc, char **argv)
             if (!saved && remember && !vault.automatic && !vault.saving && steam_provider_save_automatic_session(p)) saved = 1;
             if (screen == S_SIGNIN) screen = S_HOME;
             if (library_sync(p, &lv, search)) {
+                steplog_once("main: library copied, %u games", (unsigned)lib_n);
                 int t;
                 for (t = 0; t < 2; ++t) {
                     size_t k;
@@ -1239,7 +1241,7 @@ int main(int argc, char **argv)
         /* The home shelf, and the news wanted: the games on the shelf, plus
          * the one whose news is open. */
         shelf_n = 0;
-        if (st.state == STEAM_ONLINE && lib_ok) shelf_build();
+        if (st.state == STEAM_ONLINE && lib_ok) { shelf_build(); if (lib_n) steplog_once("main: home shelf built, %u games", (unsigned)shelf_n); }
         {
             uint32_t wl[9], fa[8], key = 2166136261u;
             size_t wn = 0, fn = 0, k;
@@ -1426,6 +1428,8 @@ int main(int argc, char **argv)
                 text(f_small, SW - 40, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "Updating...");
             } else if (lv.license_scanning && lib_n) {
                 text(f_small, SW - 40, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "Finding every game you own...");
+            } else if (lv.state == STEAM_LIBRARY_READY && lv.license_error == 3406 && lib_n) {
+                text(f_small, SW - 40, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "Skipped finding more games after last stop. ZR to try");
             } else if (lv.state == STEAM_LIBRARY_READY && lv.license_error && lib_n) {
                 text(f_small, SW - 40, 106 - TTF_FontHeight(f_small) / 2, C_DIM, AL_RIGHT, 0, "Some games may be missing (%u). ZR to retry", lv.license_error);
             } else if (lv.state == STEAM_LIBRARY_READY && lv.license_unchecked && lib_n) {
@@ -2466,6 +2470,8 @@ int main(int argc, char **argv)
         covers_want(want, (const char (*)[41])want_icon, nwant);
 #undef WANT
         if ((int)screen != log_screen) { log_screen = (int)screen; steplog("main: screen %d", log_screen); }
+        if ((Sint32)(now - log_alive) >= 5000) { log_alive = now; steplog("main: alive, frame %u, games %u", (unsigned)frame_no, (unsigned)lib_n); }
+        if (lib_n) steplog_once("main: first frame with games drawn");
         SDL_RenderPresent(ren);
         steplog_once("main: first frame shown");
     }
