@@ -269,11 +269,13 @@ sample data and made-up cover art from `preview/sample-art.py`, and never
 contacts Steam.
 
 To publish a version: set `APP_VERSION` in the Makefile, build, then make a
-GitHub release tagged `v<version>` (for example `v1.0.0-beta`) with
-`SteamNX.nro` as an asset, named exactly that, so the in-app updater finds
-it. Leave GitHub's "Set as a pre-release" box unticked, even for a beta:
-GitHub doesn't show pre-releases as the latest release, so the updater
-wouldn't see it. A beta counts as older than the release with the same
-numbers (`v1.0.0-beta` < `v1.0.0-beta.2` < `v1.0.0` < `v1.0.1-beta`).
+GitHub release tagged `v<version>` (for example `v1.0.1`) with `SteamNX.nro`
+as an asset, named exactly that, so the in-app updater finds it. Leave
+GitHub's "Set as a pre-release" box unticked: GitHub doesn't show
+pre-releases as the latest release, so the updater wouldn't see it.
+
+Version numbers: a big update raises the middle number (1.0.0 to 1.1.0) and a
+bug fix raises the last one (1.0.0 to 1.0.1). A beta counts as older than the
+release with the same numbers (`v1.0.0-beta` < `v1.0.0` < `v1.0.1`).
 
 License: the code is LGPL-2.1-or-later (LICENSE-LGPL-2.1); the repository is published under GPL-3.0 (LICENSE). See NOTICE.md.

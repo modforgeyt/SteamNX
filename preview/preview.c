@@ -135,7 +135,7 @@ void autorun_setup_cancel(void) { }
 void autorun_setup_stop(void) { }
 
 /* SteamNX's own updater, scripted. The newer version is a made-up sample. */
-static struct self_update_view suv = {.checked = 1, .newer = 1, .latest = "v1.0.0-beta.3", .published = "2026-12-20", .size = 9976005ull,
+static struct self_update_view suv = {.checked = 1, .newer = 1, .latest = "v1.0.1", .published = "2026-12-20", .size = 9976005ull,
                                       .digest = "9b2e4c1a7d0f3e6b8a5c2d1f0e9b7a3c6d4e8f1a2b5c7d0e3f6a9b2c5d8e1f4a",
                                       .nro = "sdmc:/switch/SteamNX/SteamNX.nro"};
 void self_update_start(const char *a) { (void)a; }
