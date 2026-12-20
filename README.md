@@ -36,15 +36,19 @@ Update.
 
 ## Use
 
-1. **A** starts the QR sign-in. In the Steam phone app tap the shield
-   (Steam Guard) > Scan a QR code, then approve.
+1. The sign-in screen shows a QR code by itself. In the Steam phone app tap
+   the shield (Steam Guard) > Scan a QR code, then approve. On the left, move
+   with the D-pad (or tap) and press **A**: Stay signed in, New QR code,
+   Update SteamNX, Autorun and Exit. **X** switches Stay signed in. If you
+   have a saved sign-in that SteamNX can't open, no new code is made until
+   you choose New QR code.
 2. **Home** shows **Recent games** (the games you started from this app,
    newest first; before you've started any, your installed games) with a
    **Library** card at the end, and **What's new** under it: news posts for
    those games. Up and down switch rows, **A** opens a game or a post, **Y**
    shows all news, **X** opens Autorun, **+** exits.
 3. **-** (or the button at the top left) opens the side menu on any main
-   screen: Home, Library, What's new, Autorun, Log out, Exit.
+   screen: Home, Library, What's new, Autorun, Update SteamNX, Log out, Exit.
 4. The library is a grid of covers. **L / R** switch between **Installed** and
    **Not installed**. Move with the D-pad or left stick (hold to scroll),
    **A** opens a game, **Y** searches, **B** clears the search (or goes back
@@ -122,7 +126,7 @@ program. All presets are untested on a real Switch: try one, and go back to
 ## Updates
 
 SteamNX looks for a newer version on start. When one is out it says so once;
-open the menu (**−**) and choose **Update SteamNX**, then **Update to …**.
+choose **Update SteamNX** on the sign-in screen or in the menu (**−**), then **Update to …**.
 Nothing is downloaded until you choose that. When it's done, choose
 **Restart SteamNX**. The old copy is kept beside it as `SteamNX.nro.bak`; to
 go back, delete `SteamNX.nro` and rename the `.bak` file to `SteamNX.nro`.

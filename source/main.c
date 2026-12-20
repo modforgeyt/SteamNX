@@ -143,13 +143,13 @@ static const char *sign_in_error(unsigned int code)
     case 2: case 102: return "No connection to Steam. Check the Switch's Wi-Fi and try again.";
     case 103: return "Secure connection to Steam failed. Check the Switch's date and time.";
     case 104: case 106: case 4: case 6: return "Steam isn't answering right now. Try again later.";
-    case 1027: return "The QR code expired. Press A for a new one.";
+    case 1027: return "The QR code expired. Choose Try again for a new one.";
     case 1084: return "Steam's rate limit was reached. Wait a while, then try again.";
     case 1015: return "Steam denied this sign-in.";
     case 1065: case 1088: return "Wrong Steam Guard code. Try again.";
     case 3401: return "Can't read or save the saved sign-in on the SD card.";
     case 3402: case 3403: return "The saved sign-in can't be used any more. Sign in again.";
-    default: return "Sign-in failed. Press A to try again.";
+    default: return "Sign-in failed. Choose Try again.";
     }
 }
 
@@ -777,27 +777,6 @@ static void note(int x, int *y, SDL_Color dot, int wrap, const char *s)
     *y += text_wrap(f_small, x + 22, *y, C_TEXT, wrap - 22, "%s", s) + 8;
 }
 
-static void toggle(int x, int y, int on)
-{
-    rrect(x, y, 64, 34, 17, on ? C_ACCENT : (SDL_Color){255, 255, 255, 50});
-    rrect(on ? x + 34 : x + 4, y + 4, 26, 26, 13, C_WHITE);
-}
-
-/* A phone with a code on it, for the sign-in screen. Just a picture. */
-static void phone_picture(int x, int y)
-{
-    static const char *const pat[] = {"1110101", "1010010", "1110110", "0001011", "1101101", "0110100", "1011011"};
-    int i, j;
-    rrect(x, y, 200, 360, 30, (SDL_Color){255, 255, 255, 46});
-    rrect(x + 10, y + 16, 180, 328, 22, (SDL_Color){14, 16, 21, 255});
-    rrect(x + 75, y + 24, 50, 8, 4, (SDL_Color){255, 255, 255, 40});
-    rrect(x + 30, y + 110, 140, 140, 12, C_WHITE);
-    for (j = 0; j < 7; ++j)
-        for (i = 0; i < 7; ++i)
-            if (pat[j][i] == '1') fill(x + 44 + i * 16, y + 124 + j * 16, 16, 16, C_DARK);
-    rrect(x + 50, y + 280, 100, 34, 17, C_ACCENT);
-    text(f_tiny, x + 100, y + 297 - TTF_FontHeight(f_tiny) / 2, C_DARK, AL_CENTER, 0, "Approve");
-}
 
 static void toast_draw(const char *s)
 {
@@ -1069,7 +1048,7 @@ int main(int argc, char **argv)
     PadState pad;
     struct steam_provider *p;
     enum screen screen = S_SIGNIN, back = S_LIBRARY, ar_back = S_SIGNIN, up_back = S_HOME;
-    int up_sel = 0, up_told = 0;
+    int up_sel = 0, up_told = 0, si_sel = 0, si_started = 0, si_error = 0;
     enum confirm confirm = C_NONE;
     int remember = 1, saved = 0, quit = 0, ar_shown = 0, ar_told = 0, ar_sel = 0, ar_done_seen = 0, tab = -1, dlg_sel = 1, act_sel = 0, act_sig = -1, finger = 0;
     size_t sel[2] = {0, 0}, prop_sel = 0, exe_sel = 0, perf_sel = 0, i;
@@ -1192,6 +1171,7 @@ int main(int argc, char **argv)
             /* "Stay signed in": saved once per sign-in, encrypted to this console. */
             if (!saved && remember && !vault.automatic && !vault.saving && steam_provider_save_automatic_session(p)) saved = 1;
             if (screen == S_SIGNIN) screen = S_HOME;
+            si_started = 0; /* after a log-out, the sign-in screen gets a fresh code */
             if (library_sync(p, &lv, search)) {
                 steplog_once("main: library copied, %u games", (unsigned)lib_n);
                 int t;
@@ -1225,8 +1205,8 @@ int main(int argc, char **argv)
         }
         if (ar.installed_now) ar_done_seen = 1;
         /* A newer SteamNX is mentioned once; nothing is downloaded until chosen. */
-        if (!up_told && su.checked && su.newer && (screen == S_LIBRARY || screen == S_HOME) && (Sint32)(toast_until - now) <= 0) {
-            snprintf(toast, sizeof(toast), "SteamNX %s is out. Open the menu (-) and choose Update SteamNX.", su.latest);
+        if (!up_told && su.checked && su.newer && (screen == S_LIBRARY || screen == S_HOME || screen == S_SIGNIN) && (Sint32)(toast_until - now) <= 0) {
+            snprintf(toast, sizeof(toast), screen == S_SIGNIN ? "SteamNX %s is out. Choose Update SteamNX to get it." : "SteamNX %s is out. Open the menu (-) and choose Update SteamNX.", su.latest);
             toast_until = now + 6000;
             up_told = 1;
         }
@@ -1303,96 +1283,122 @@ int main(int argc, char **argv)
         }
 
         if (screen == S_SIGNIN) {
-            char challenge[512];
+            /* Sign-in: the QR code shows by itself on the right, like a PC
+             * sign-in page; everything on the left works with the D-pad and A,
+             * or by touch. */
+            enum { SI_STAY, SI_CODE, SI_GUARD, SI_SAVED, SI_UPDATE, SI_AUTORUN, SI_EXIT, SI_COUNT };
+            static const char *const steps[] = {"Open the Steam app on your phone.", "Tap the shield (Steam Guard), then \"Scan a QR code\".",
+                                                "Point it at this code and approve."};
+            int rows[SI_COUNT], nrows = 0, k, y, waiting = st.state == STEAM_CONFIRM_DEVICE || st.state == STEAM_NEED_GUARD;
+            char challenge[512], tag[96];
+            /* A saved sign-in that this app didn't make (a passphrase one) is
+             * never replaced without the player choosing New QR code. */
+            if (st.state == STEAM_OFFLINE && !si_started && !vault.present) { steam_provider_login_qr(p); si_started = 1; }
+            rows[nrows++] = SI_STAY;
+            rows[nrows++] = SI_CODE;
+            if (st.state == STEAM_NEED_GUARD) rows[nrows++] = SI_GUARD;
+            if (st.state == STEAM_ERROR && vault.automatic) rows[nrows++] = SI_SAVED;
+            rows[nrows++] = SI_UPDATE;
+            rows[nrows++] = SI_AUTORUN;
+            rows[nrows++] = SI_EXIT;
+            if (si_error != (st.state == STEAM_ERROR)) { si_error = st.state == STEAM_ERROR; if (si_error) si_sel = 1; }
+            if (si_sel >= nrows) si_sel = nrows - 1;
             fill(0, 0, SW, SH, C_BG);
             ramp(0, 0, SW, 420, with_alpha(C_ACCENT, 26), 1, 1);
             ramp(0, SH - 300, SW, 300, (SDL_Color){120, 90, 240, 22}, 1, 0);
             top_bar("SteamNX", 0, "", &dl);
-            shadow(120, 104, 1040, 500, 28, 140);
-            rrect(120, 104, 1040, 500, 28, (SDL_Color){24, 27, 34, 240});
+            shadow(90, 92, 1100, 540, 28, 140);
+            rrect(90, 92, 1100, 540, 28, (SDL_Color){24, 27, 34, 240});
+            fill(680, 128, 1, 468, (SDL_Color){255, 255, 255, 24});
             steam_provider_challenge(p, challenge);
-            switch (st.state) {
-            case STEAM_OFFLINE: {
-                text(f_title, 180, 150, C_TEXT, AL_LEFT, 0, "Sign in to Steam");
-                text_wrap(f_mid, 180, 212, C_DIM, 560, "Use the Steam app on your phone to approve. No password is typed or stored on this Switch.");
-                text(f_mid, 180, 318, C_TEXT, AL_LEFT, 0, "Stay signed in on this Switch");
-                toggle(640, 314, remember);
-                hit(H_TOGGLE, 170, 304, 550, 54);
-                text_wrap(f_tiny, 180, 362, C_FAINT, 540,
+
+            /* left: title and the things to choose */
+            text(f_title, 140, 120, C_TEXT, AL_LEFT, 0, "Sign in");
+            text_wrap(f_small, 140, 178, C_DIM, 500, "Approve with the Steam app on your phone. No password is typed or stored on this Switch.");
+            for (k = 0, y = 244; k < nrows; ++k, y += 62) {
+                const char *label = "", *t = NULL;
+                SDL_Color tc = C_DIM;
+                tag[0] = 0;
+                switch (rows[k]) {
+                case SI_STAY: label = "Stay signed in"; t = remember ? "On" : "Off"; tc = remember ? C_GOOD : C_DIM; break;
+                case SI_CODE: label = st.state == STEAM_ERROR ? "Try again with a new QR code" : "New QR code"; break;
+                case SI_GUARD: label = "Type a Steam Guard code"; t = "Steam asks"; tc = C_WARN; break;
+                case SI_SAVED: label = "Retry saved sign-in"; break;
+                case SI_UPDATE:
+                    label = "Update SteamNX";
+                    if (su.job == SELF_CHECKING) t = "Checking...";
+                    else if (su.job != SELF_IDLE) t = "Updating...";
+                    else if (su.installed_now) { t = "Restart to finish"; tc = C_GOOD; }
+                    else if (su.checked && su.newer) { snprintf(tag, sizeof(tag), "%s is out", su.latest); t = tag; tc = C_WARN; }
+                    else if (su.checked) { snprintf(tag, sizeof(tag), "%s, up to date", STEAMNX_VERSION); t = tag; }
+                    else { snprintf(tag, sizeof(tag), "Version %s", STEAMNX_VERSION); t = tag; }
+                    break;
+                case SI_AUTORUN: label = "Autorun"; t = ar.job != AUTORUN_IDLE ? "Working..." : ar.present ? (ar.update ? "Update ready" : "Installed") : "Not installed";
+                    tc = ar.present && !ar.update ? C_DIM : C_WARN; break;
+                default: label = "Exit"; break;
+                }
+                list_row(H_ROW + k, 140, y, 500, label, k == si_sel, t, tc);
+            }
+
+            /* right: the code */
+            text(f_bold, 935, 120, C_TEXT, AL_CENTER, 0, "Sign in with a QR code");
+            if (waiting && challenge[0]) draw_qr(challenge, 795, 160, 280);
+            else {
+                rrect(795, 160, 280, 280, 18, (SDL_Color){255, 255, 255, 18});
+                if (st.state == STEAM_ERROR) {
+                    rrect(907, 196, 56, 56, 28, C_BAD);
+                    text(f_title, 935, 224 - TTF_FontHeight(f_title) / 2, C_WHITE, AL_CENTER, 0, "!");
+                    text_wrap(f_small, 815, 272, C_TEXT, 240, "%s", sign_in_error(st.error));
+                    text(f_tiny, 935, 410, C_FAINT, AL_CENTER, 0, "Error %u", st.error);
+                } else if (st.state == STEAM_OFFLINE) {
+                    text(f_small, 935, 290 - TTF_FontHeight(f_small) / 2, C_DIM, AL_CENTER, 250, "%s", vault.present ? "Choose New QR code to sign in." : "Getting a code...");
+                } else {
+                    spinner(935, 280, 28);
+                    text(f_small, 935, 330, C_DIM, AL_CENTER, 240, "%s", st.state == STEAM_LOGGING_ON || st.state == STEAM_ONLINE ? "Signing in..." :
+                                                                   st.state == STEAM_CONNECTING ? "Connecting to Steam..." : "Getting a code...");
+                }
+            }
+            if (si_sel < nrows && rows[si_sel] == SI_STAY)
+                text_wrap(f_tiny, 730, 460, C_FAINT, 410,
                           "If on, the sign-in is saved in sdmc:/switch/wine/steam-session.vault, encrypted with this Switch's own key. "
                           "The SD card alone can't unlock it elsewhere, but other homebrew on this Switch could read it. Log out deletes it.");
-                focus_pill(H_SIGNIN, 180, 490, "Sign in with QR code", 1, 1);
-                phone_picture(840, 160);
-                {
-                    static const char *const h[] = {"X", "Stay signed in", "-", "Autorun", "+", "Exit", "A", "Sign in"};
-                    hint_bar(h, 4);
+            else {
+                for (k = 0, y = 460; k < 3; ++k) {
+                    rrect(730, y, 26, 26, 13, C_ACCENT);
+                    text(f_tiny, 743, y + 13 - TTF_FontHeight(f_tiny) / 2, C_DARK, AL_CENTER, 0, "%d", k + 1);
+                    y += text_wrap(f_small, 768, y + 2, C_TEXT, 380, "%s", steps[k]) + 10;
                 }
-                if (tap == H_SIGNIN) down |= HidNpadButton_A;
-                if (tap == H_TOGGLE) down |= HidNpadButton_X;
-                if (down & HidNpadButton_A) steam_provider_login_qr(p);
-                if (down & HidNpadButton_X) remember = !remember;
-                if (down & HidNpadButton_Minus) { ar_back = S_SIGNIN; screen = S_AUTORUN; ar_sel = 0; }
-                break;
+                if (st.state == STEAM_NEED_GUARD) text_wrap(f_tiny, 730, y + 2, C_WARN, 410, "Steam also wants a Steam Guard code: choose Type a Steam Guard code.");
+                else if (st.error == 1065 || st.error == 1088) text_wrap(f_tiny, 730, y + 2, C_BAD, 410, "%s", sign_in_error(st.error));
             }
-            case STEAM_CONFIRM_DEVICE:
-            case STEAM_NEED_GUARD: {
-                int y = 220, k;
-                static const char *const steps[] = {"Open the Steam app and tap the shield (Steam Guard).",
-                                                    "Tap \"Scan a QR code\".", "Point it at this screen and approve."};
-                if (challenge[0]) draw_qr(challenge, 170, 144, 420);
-                else { rrect(170, 144, 420, 420, 18, (SDL_Color){255, 255, 255, 20}); spinner(380, 354, 30); }
-                text(f_title, 640, 150, C_TEXT, AL_LEFT, 500, "Scan the code");
-                for (k = 0; k < 3; ++k) {
-                    rrect(640, y, 36, 36, 18, C_ACCENT);
-                    text(f_bold, 658, y + 18 - TTF_FontHeight(f_bold) / 2, C_DARK, AL_CENTER, 0, "%d", k + 1);
-                    int th = text_wrap(f_mid, 692, y + 4, C_TEXT, 440, "%s", steps[k]);
-                    y += th + 30 > 64 ? th + 30 : 64;
-                }
-                if (st.state == STEAM_NEED_GUARD) text_wrap(f_small, 640, y + 4, C_WARN, 480, "Steam also wants a Steam Guard code. Press Y to type it.");
-                if (st.error == 1065 || st.error == 1088) text_wrap(f_small, 640, y + 60, C_BAD, 480, "%s", sign_in_error(st.error));
-                text_wrap(f_tiny, 640, 520, C_FAINT, 480, "Keep this screen open until your phone says you're signed in. The code changes every so often.");
-                if (st.state == STEAM_NEED_GUARD) {
-                    static const char *const h[] = {"Y", "Steam Guard code", "B", "Cancel"};
-                    hint_bar(h, 2);
-                } else {
-                    static const char *const h[] = {"B", "Cancel"};
-                    hint_bar(h, 1);
-                }
-                if ((down & HidNpadButton_Y) && st.state == STEAM_NEED_GUARD) {
+            {
+                static const char *const h[] = {"X", "Stay signed in", "+", "Exit", "A", "Select"};
+                hint_bar(h, 3);
+            }
+
+            /* controller and touch */
+            if (tap >= H_ROW && tap < H_ROW + nrows) { si_sel = tap - H_ROW; down |= HidNpadButton_A; }
+            if (down & HidNpadButton_AnyUp) si_sel = si_sel ? si_sel - 1 : nrows - 1;
+            if (down & HidNpadButton_AnyDown) si_sel = si_sel + 1 < nrows ? si_sel + 1 : 0;
+            if (down & HidNpadButton_X) remember = !remember;
+            if ((down & HidNpadButton_Y) && st.state == STEAM_NEED_GUARD) down |= HidNpadButton_A, si_sel = 2;
+            if (down & HidNpadButton_A) {
+                switch (rows[si_sel]) {
+                case SI_STAY: remember = !remember; break;
+                case SI_CODE: steam_provider_login_qr(p); si_started = 1; break;
+                case SI_GUARD: {
                     char code[16] = "";
                     if (keyboard("Steam Guard code", NULL, code, sizeof(code)) && code[0]) steam_provider_guard(p, code);
                     memset(code, 0, sizeof(code));
+                    break;
                 }
-                if (down & HidNpadButton_B) steam_provider_logout(p);
-                break;
-            }
-            case STEAM_ERROR:
-                rrect(180, 160, 64, 64, 32, C_BAD);
-                text(f_title, 212, 192 - TTF_FontHeight(f_title) / 2, C_WHITE, AL_CENTER, 0, "!");
-                text(f_title, 270, 168, C_TEXT, AL_LEFT, 0, "Couldn't sign in");
-                text_wrap(f_mid, 180, 260, C_TEXT, 900, "%s", sign_in_error(st.error));
-                text(f_small, 180, 340, C_FAINT, AL_LEFT, 0, "Error %u", st.error);
-                focus_pill(H_SIGNIN, 180, 490, "Try a new QR code", 1, 1);
-                if (vault.automatic) {
-                    static const char *const h[] = {"Y", "Retry saved sign-in", "+", "Exit", "A", "New QR code"};
-                    hint_bar(h, 3);
-                } else {
-                    static const char *const h[] = {"+", "Exit", "A", "New QR code"};
-                    hint_bar(h, 2);
+                case SI_SAVED: steam_provider_resume_session(p); break;
+                case SI_UPDATE: up_back = S_SIGNIN; screen = S_UPDATE; up_sel = 0; break;
+                case SI_AUTORUN: ar_back = S_SIGNIN; screen = S_AUTORUN; ar_sel = 0; break;
+                default: quit = 1; break;
                 }
-                if (tap == H_SIGNIN) down |= HidNpadButton_A;
-                if (down & HidNpadButton_A) steam_provider_login_qr(p);
-                if ((down & HidNpadButton_Y) && vault.automatic) steam_provider_resume_session(p);
-                break;
-            default: {
-                static const char *const h[] = {"+", "Exit"};
-                spinner(SW / 2, 300, 34);
-                text(f_big, SW / 2, 372, C_TEXT, AL_CENTER, 0, "%s", st.state == STEAM_CONNECTING ? "Connecting to Steam" :
-                                                               st.state == STEAM_LOGGING_ON ? "Signing in to your account" : "Checking with Steam");
-                hint_bar(h, 1);
-                break;
             }
-            }
+            if (down & HidNpadButton_Minus) { ar_back = S_SIGNIN; screen = S_AUTORUN; ar_sel = 0; }
             if (down & HidNpadButton_Plus) quit = 1;
         } else if (screen == S_LIBRARY) {
             int t = tab < 0 ? 0 : tab, x, k;
