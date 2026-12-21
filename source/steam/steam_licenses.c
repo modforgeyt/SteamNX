@@ -12,8 +12,8 @@
  * pending, expired, cancelled by user or admin, fraud lock, not activated. */
 #define LICENSE_UNUSABLE (0x04u | 0x08u | 0x10u | 0x20u | 0x400u | 0x800u)
 #define LICENSE_SINGLE_PURCHASE 1u /* ELicenseType: bought or given to keep */
-#define PACKAGE_BATCH 200
-#define APP_BATCH 16
+#define PACKAGE_BATCH 25 /* small requests: Steam answers each with less at once */
+#define APP_BATCH 8
 
 long steam_licenses_parse(const unsigned char *body, size_t size, uint32_t account_id,
                           struct steam_package *out, size_t capacity)
@@ -426,7 +426,7 @@ struct steam_licenses_result steam_licenses_extend(struct steam_backend *b, cons
                 steam_wire_uint(&p, 1, ask[j]);
                 steam_wire_bytes(&w, 2, one, p.size);
             }
-            if (i % (APP_BATCH * 8) == 0) steplog("licenses: looking up apps %u of %u", (unsigned)i, (unsigned)wanted);
+            if (i % (APP_BATCH * 16) == 0) steplog("licenses: looking up apps %u of %u", (unsigned)i, (unsigned)wanted);
             if (w.failed || !steam_cm_request_parts(b->cm, 8903, b->account, b->session, ++b->job, body, w.size, app_part, &k)) {
                 res.error = 2000 + steam_cm_error(b->cm);
                 if (!res.error || res.error == 2000) res.error = 3404;

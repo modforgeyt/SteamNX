@@ -44,7 +44,7 @@ DATA		:=	data
 INCLUDES	:=	source source/steam
 APP_TITLE	:=	SteamNX
 APP_AUTHOR	:=	Modforge
-APP_VERSION := 1.2.0
+APP_VERSION := 1.2.1
 ICON		:=	icon/icon.jpg
 #ROMFS	:=	romfs
 

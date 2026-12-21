@@ -67,6 +67,7 @@ static int license_tick(void *context)
 {
     struct steam_provider *p=context;int busy;
     SDL_LockMutex(p->mutex);busy=p->install_app||p->inspect_app||p->remove_app||p->refresh_library;SDL_UnlockMutex(p->mutex);
+    SDL_Delay(25); /* one small request at a time, with a breather between */
     return !busy&&connection_tick(context);
 }
 static int download_tick(void *context)
@@ -204,6 +205,7 @@ authenticated:
     SDL_LockMutex(p->mutex);p->library_view.state=STEAM_LIBRARY_IDLE;SDL_UnlockMutex(p->mutex);
     steam_provider_refresh_library(p);
     last=SDL_GetTicks();
+    Uint32 scan_due=0;
     while(!cancelled(p)) {
       finish_discard(p);
       int refresh;
@@ -278,9 +280,14 @@ authenticated:
             if(!lib_error)p->library_view.license_scanning=1;
             SDL_UnlockMutex(p->mutex);
             steplog("steam: library shown, error %u",lib_error);
-            /* Then every other owned game, from the account's licenses. The
-             * list shown so far stays until this finishes. */
-            if(!lib_error){
+            /* Every other owned game, from the account's licenses, a few
+             * seconds later: the sign-in is saved and the home screen is up
+             * first, and the list shown so far stays until this finishes. */
+            if(!lib_error)scan_due=(SDL_GetTicks()+3000u)|1u;
+        }
+        if(scan_due&&(Sint32)(SDL_GetTicks()-scan_due)>=0&&!install_app&&!inspect_app&&!remove_app){
+            scan_due=0;
+            {
                 unsigned char *licenses=NULL;size_t licenses_size=0;
                 struct steam_library copy={0};struct steam_licenses_result lr={.error=3400};
                 struct steam_backend lb={.cm=cm,.account=auth->steam_id,.session=session,.cell_id=cell,.job=job};
