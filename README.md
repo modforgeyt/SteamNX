@@ -125,30 +125,40 @@ for free) and adds any games and apps that list left out, with a
 
 ## Performance
 
-Games run inside Autorun, so the speed comes from how Autorun runs them, not
-from SteamNX. **Performance** writes Autorun's own per-game files next to the
-program. All presets are untested on a real Switch: try one, and go back to
-**Autorun default** if the game gets worse or breaks.
+Games run inside Autorun, so their speed comes from how Autorun runs them.
+**Properties > Performance** writes Autorun's own per-game settings file,
+`<name>.wine-nx.txt` beside the program, with the same keys Autorun's own
+per-game menu uses; any other lines in it are kept. None of this has been
+tried with a game on a real Switch yet: if a game gets worse or breaks, pick
+**Autorun default** (or **Compatible**).
 
-- **Speed preset** writes `<name>.box64.txt` (Box64 settings; used only when
-  Autorun runs the game with Box64, not FEX):
-  - Autorun default: no file.
-  - Faster: `BIGBLOCK=3` (suggested for Wine in Box64's guide), `FORWARD=512`.
-  - Fastest: Faster plus `FORWARD=1024`, `SAFEFLAGS=0`, `WEAKBARRIER=2`,
-    `X87DOUBLE=1`. Least accurate; some games crash or glitch.
-  - Many threads: `BIGBLOCK=0`, `WAIT=0`, for Unity and other games with many
-    threads.
-  - Stable: stricter settings (`STRONGMEM=1`, `SAFEFLAGS=2`, no fast NaN or
-    rounding, `CALLRET=0`). Slower, for games that crash.
-  - Low memory: `PURGE=1`, for long sessions.
-  If the game already has a `.box64.txt` of yours or Autorun's, it is kept
-  as `.box64.txt.old` the first time.
-- **Graphics** sets `d3d=dxvk` in `<name>.wine-nx.txt` (DXVK, Direct3D 8 to 11
-  over Vulkan) or removes it (Wine's own Direct3D, Autorun's default). Other
-  lines in that file are kept. DXVK needs Autorun's Windows DLLs installed.
+- **Fast** is set the first time you play a game from SteamNX, unless you
+  already picked a preset or the game has speed settings from Autorun's menu:
+  `sync=horizon` (Autorun's faster thread waits), `lazy-file-views=1`
+  (faster loading: only the parts of files the game uses) and
+  `FEX_MAXINST=5000` (bigger blocks of translated code).
+- **Fastest**: Fast with `FEX_MAXINST=10000` and FEX's second lookup cache on
+  (`FEX_DISABLEL2CACHE=0`), for fewer stutters. Uses more memory.
+- **Compatible**: exact x86 memory order (`FEX_TSOENABLED=1`), checks for code
+  that changes itself (`FEX_SMCCHECKS=mtrack`) and full x87 math. Slower,
+  for games that crash, freeze or draw wrong.
+- **Box64**: runs the game with Box64 instead of FEX (`cpu=box64`), with
+  Box64's bigger blocks for Wine games in `<name>.box64.txt`. A `.box64.txt`
+  of your own is kept as `.box64.txt.old`.
+- **Low memory**: smaller blocks and caches, for big games that close after a
+  while.
+- **Autorun default** removes SteamNX's settings and stays that way.
+- **Graphics**: **DXVK (Vulkan)** is Autorun's default for Direct3D 9 to 11
+  (a game set to DXVK + VKD3D for Direct3D 12 stays so); **Wine Direct3D**
+  (`d3d=wine`) is for games that draw wrong with DXVK. **Cap at 30 fps**
+  (`frame-limit=30`) gives steadier frame times in heavy games, and **FSR
+  upscaling** (`upscaling=fsr`) sharpens a game you set to a lower resolution.
+  Both work for Vulkan and DXVK games only.
+- Earlier versions of SteamNX wrote Box64 settings only, which do nothing now
+  that Autorun runs games with FEX. Those files are removed when you pick a
+  preset.
 - More speed is in Autorun itself: run its **Quick setup** for the Horizon-OC
-  overclock, and its own per-game options (Y in Autorun's game list) for
-  upscaling, frame generation and FEX instead of Box64.
+  overclock. SteamNX doesn't change clock speeds.
 
 ## Updates
 
@@ -191,7 +201,7 @@ the download, did Quake III reach its menu, and any error number shown.
 PCGamingWiki says Undertale's Steam version has no DRM except Steam's own
 `steam_api.dll`, which it lists as removable. This app leaves it in place. It's a
 32-bit GameMaker game drawn with Direct3D 9; Autorun runs 32-bit games through
-WoW64 and Box64 and draws Direct3D 9 through Wine's Direct3D or DXVK. It
+WoW64 and FEX (or Box64) and draws Direct3D 9 through DXVK or Wine's Direct3D. It
 hasn't been tried on a Switch yet.
 
 1. Press R for Not installed, pick Undertale, press A, then Install.
@@ -201,9 +211,10 @@ hasn't been tried on a Switch yet.
    .exe disagrees: please report that.
 3. Choose Play. Controls are the keyboard's: Z or Enter confirms, X or Shift
    goes back, C or Ctrl opens the menu.
-4. If it shows a black screen or the controller does nothing, open Autorun,
-   press + > Add game, choose the same .exe the game page shows, then in its
-   options (Y) switch between Wine's Direct3D and DXVK, or set its controls.
+4. If it shows a black screen, try **Wine Direct3D** in Properties >
+   Performance, then the **Compatible** preset. If the controller does
+   nothing, open Autorun, press + > Add game, choose the same .exe the game
+   page shows, and set its controls in its options (Y).
 
 Please report: did it reach the title screen, did it show a Steam message or
 close straight away, and did sound and the controller work.
@@ -229,8 +240,10 @@ close straight away, and did sound and the controller work.
 - Error log (numbers only, no account data): `sdmc:/switch/wine/logs/`.
 - Recent games list (game numbers only): `sdmc:/switch/wine/steam/recent.txt`.
 - App kinds list (app numbers and names): `sdmc:/switch/wine/steam/app-kinds.txt`.
-- Per-game speed files, beside each game's program: `<name>.box64.txt`,
-  `<name>.wine-nx.txt` (and `<name>.box64.txt.old` for a kept copy).
+- Per-game speed files, beside each game's program: `<name>.wine-nx.txt`
+  (Autorun's own; SteamNX's choice is the line `steamnx-preset=...`),
+  `<name>.box64.txt` for the Box64 preset (and `<name>.box64.txt.old` for a
+  kept copy).
 - Autorun: `sdmc:/switch/wine/` (`wine-nx-runtime.nro` and its files). Its
   install record is `sdmc:/switch/wine/updates/installed-release`.
 - SteamNX itself: `sdmc:/switch/SteamNX/SteamNX.nro`, the previous version

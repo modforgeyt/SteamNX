@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include "autorun_setup.h"
 #include "pe_scan.h"
+#include "perf.h"
 #include "covers.h"
 #include "news.h"
 #include "qrcodegen.h"
@@ -256,161 +257,6 @@ static int write_args(const char *exe, const char *args)
     if (ok) { unlink(p); ok = !rename(tmp, p); }
     if (!ok) unlink(tmp);
     return ok;
-}
-
-/* Speed presets: Box64 code generation options, one per line in the
- * program's .box64.txt, as Autorun documents. Values are from Box64's own
- * usage guide. They only apply when Autorun runs the game with Box64. */
-static const struct { const char *name, *about, *lines; } presets[] = {
-    {"Autorun default", "Box64's own settings. Start here, and change only if the game is slow or crashes.", ""},
-    {"Faster", "Builds bigger blocks of translated code, which Box64's guide suggests for Wine games.",
-     "BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=512\n"},
-    {"Fastest", "Also skips some exact x86 checks and uses quicker x87 math. Can cause glitches or crashes.",
-     "BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=1024\nBOX64_DYNAREC_SAFEFLAGS=0\nBOX64_DYNAREC_WEAKBARRIER=2\nBOX64_DYNAREC_X87DOUBLE=1\n"},
-    {"Many threads", "For Unity games and others that use many threads or make code while running.",
-     "BOX64_DYNAREC_BIGBLOCK=0\nBOX64_DYNAREC_WAIT=0\n"},
-    {"Stable", "Slower, but closer to a real PC. Try it if a game crashes, freezes or draws wrong.",
-     "BOX64_DYNAREC_BIGBLOCK=1\nBOX64_DYNAREC_STRONGMEM=1\nBOX64_DYNAREC_SAFEFLAGS=2\nBOX64_DYNAREC_FASTNAN=0\nBOX64_DYNAREC_FASTROUND=0\nBOX64_DYNAREC_CALLRET=0\n"},
-    {"Low memory", "Frees translated code the game no longer runs. For long sessions or games that run out of memory.",
-     "BOX64_DYNAREC_PURGE=1\n"},
-};
-#define PRESET_COUNT ((int)(sizeof(presets) / sizeof(presets[0])))
-
-/* Reads a small text file whole. -1 if missing, -2 if unreadable or too big. */
-static long read_small(const char *p, char *buf, size_t cap)
-{
-    FILE *f = fopen(p, "rb");
-    size_t n;
-    if (!f) return errno == ENOENT ? -1 : -2;
-    n = fread(buf, 1, cap, f);
-    if (ferror(f) || n == cap) { fclose(f); return -2; }
-    fclose(f);
-    buf[n] = 0;
-    if (memchr(buf, 0, n)) return -2;
-    return (long)n;
-}
-
-static int write_small(const char *p, const char *data, size_t n)
-{
-    char tmp[620];
-    FILE *f;
-    int ok;
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp", p) >= (int)sizeof(tmp) || !(f = fopen(tmp, "wb"))) return 0;
-    ok = fwrite(data, 1, n, f) == n;
-    if (fclose(f)) ok = 0;
-    if (ok) { unlink(p); ok = !rename(tmp, p); }
-    if (!ok) unlink(tmp);
-    return ok;
-}
-
-/* The preset a program uses: its index, or -1 for a .box64.txt that isn't one
- * of ours (yours or Autorun's), -2 when it can't be read. */
-static int preset_of(const char *exe)
-{
-    char p[600], buf[4096], *w, *r;
-    long n;
-    int k;
-    if (!side_path(exe, ".box64.txt", p)) return -2;
-    n = read_small(p, buf, sizeof(buf));
-    if (n == -1) return 0;
-    if (n < 0) return -2;
-    for (r = w = buf; *r; ++r) if (*r != '\r') *w++ = *r; /* Windows line ends */
-    *w = 0;
-    for (k = 1; k < PRESET_COUNT; ++k) if (!strcmp(buf, presets[k].lines)) return k;
-    return -1;
-}
-
-/* Sets a preset. A .box64.txt that isn't ours is kept as .box64.txt.old the
- * first time; if that name is taken, nothing is changed. */
-static int set_preset(const char *exe, int k, char *why, size_t whylen)
-{
-    char p[600], old[610];
-    int cur = preset_of(exe);
-    struct stat st;
-    if (k < 0 || k >= PRESET_COUNT || !side_path(exe, ".box64.txt", p)) return 0;
-    if (cur == -2) { snprintf(why, whylen, "Couldn't read the game's Box64 settings file."); return 0; }
-    if (cur == -1) {
-        snprintf(old, sizeof(old), "%s.old", p);
-        if (!lstat(old, &st)) {
-            snprintf(why, whylen, "The game has its own Box64 settings, and a .old copy already exists. Nothing was changed.");
-            return 0;
-        }
-        if (rename(p, old)) { snprintf(why, whylen, "Couldn't keep the game's own Box64 settings. Nothing was changed."); return 0; }
-    }
-    if (!k) {
-        if (unlink(p) && errno != ENOENT) { snprintf(why, whylen, "Couldn't remove the preset file."); return 0; }
-    } else if (!write_small(p, presets[k].lines, strlen(presets[k].lines))) {
-        snprintf(why, whylen, "Couldn't save the preset.");
-        return 0;
-    }
-    if (cur == -1) snprintf(why, whylen, "Your own Box64 settings were kept beside it as .box64.txt.old.");
-    return 1;
-}
-
-/* The line "d3d=..." in a program's .wine-nx.txt, if any. */
-static const char *d3d_line(const char *line)
-{
-    while (*line == ' ' || *line == '\t') ++line;
-    if (strncasecmp(line, "d3d", 3)) return NULL;
-    line += 3;
-    while (*line == ' ' || *line == '\t') ++line;
-    return *line == '=' ? line + 1 : NULL;
-}
-
-/* 1 if the program uses DXVK, 0 for Wine's own Direct3D, -1 if unreadable. */
-static int uses_dxvk(const char *exe)
-{
-    char p[600], buf[16384], *line, *next;
-    long n;
-    int dxvk = 0;
-    if (!side_path(exe, ".wine-nx.txt", p)) return -1;
-    n = read_small(p, buf, sizeof(buf));
-    if (n == -1) return 0;
-    if (n < 0) return -1;
-    for (line = buf; line && *line; line = next) {
-        const char *v;
-        next = strchr(line, '\n');
-        if (next) *next++ = 0;
-        if ((v = d3d_line(line))) {
-            while (*v == ' ' || *v == '\t') ++v;
-            dxvk = !strncasecmp(v, "dxvk", 4) && (!v[4] || v[4] == '\r' || v[4] == ' ' || v[4] == '\t');
-        }
-    }
-    return dxvk;
-}
-
-/* Switches the renderer, keeping every other line of the file. Without a
- * d3d line Autorun uses Wine's own Direct3D. */
-static int set_dxvk(const char *exe, int on)
-{
-    char p[600], buf[16384], out[16400], *line, *next;
-    size_t used = 0;
-    long n;
-    if (!side_path(exe, ".wine-nx.txt", p)) return 0;
-    n = read_small(p, buf, sizeof(buf));
-    if (n == -2) return 0;
-    if (n == -1) buf[0] = 0;
-    for (line = buf; *line; line = next) {
-        size_t len;
-        next = strchr(line, '\n');
-        len = next ? (size_t)(next - line) + 1 : strlen(line);
-        next = line + len;
-        {
-            size_t end = len - (line[len - 1] == '\n'); /* index just past the text */
-            char c = line[end];
-            int is_d3d;
-            line[end] = 0;
-            is_d3d = d3d_line(line) != NULL;
-            line[end] = c;
-            if (is_d3d) continue;
-        }
-        memcpy(out + used, line, len);
-        used += len;
-        if (line[len - 1] != '\n') out[used++] = '\n';
-    }
-    if (on) { memcpy(out + used, "d3d=dxvk\n", 9); used += 9; }
-    if (!used) return !unlink(p) || errno == ENOENT;
-    return write_small(p, out, used);
 }
 
 /* How a game uses Steam's steam_api.dll: STEAM_API_NONE when it doesn't ship one,
@@ -1062,7 +908,8 @@ int main(int argc, char **argv)
     int remember = 1, saved = 0, quit = 0, ar_shown = 0, ar_told = 0, ar_sel = 0, ar_done_seen = 0, tab = -1, dlg_sel = 1, act_sel = 0, act_sig = -1, finger = 0;
     size_t sel[2] = {0, 0}, prop_sel = 0, exe_sel = 0, perf_sel = 0, i;
     /* The performance screen's view of the game's files, read when it opens. */
-    int perf_preset = 0, perf_dxvk = 0, perf_arch = 0, perf_loaded = 0;
+    int perf_arch = 0, perf_loaded = 0;
+    struct perf_state perf = {0};
     uint32_t sel_app[2] = {0, 0}, named_app = 0;
     float scroll[2] = {0, 0}, scroll_to[2] = {0, 0}, pop = 1, fx = 0, fy = 0;
     char search[64] = "", toast[512] = "", launch_exe[512] = "", dl_name[128] = "";
@@ -2562,11 +2409,13 @@ int main(int argc, char **argv)
                     }
                 }
             } else if (screen == S_PERF) {
+                /* Left: one speed preset; right: graphics. Up and down move in a
+                 * column, left and right switch columns. */
+                enum { PR_DXVK = PERF_COUNT, PR_WINE, PR_CAP30, PR_FSR, PR_END };
                 char why[200] = "";
-                int dxvk_ok, cx = x0 + 420, focus;
+                int dxvk_ok, cx = x0 + 420, focus, row;
                 if (!perf_loaded) {
-                    perf_preset = preset_of(exe);
-                    perf_dxvk = uses_dxvk(exe);
+                    perf_read(exe, &perf);
                     perf_arch = pe_machine(exe);
                     perf_loaded = 1;
                 }
@@ -2574,50 +2423,67 @@ int main(int argc, char **argv)
                 text(f_big, x0, 156, C_ACCENT, AL_LEFT, 0, "Performance");
                 text(f_bold, x0, 204, C_DIM, AL_LEFT, 0, "Speed preset");
                 text(f_bold, cx, 204, C_DIM, AL_LEFT, 0, "Graphics");
-                for (k = 0; k < PRESET_COUNT; ++k)
-                    list_row(H_ROW + k, x0, 240 + k * 60, 400, presets[k].name, (size_t)k == perf_sel,
-                             k == perf_preset ? "In use" : "", C_GOOD);
-                list_row(H_ROW + PRESET_COUNT, cx, 240, 400, "Wine Direct3D", perf_sel == (size_t)PRESET_COUNT,
-                         perf_dxvk == 0 ? "In use" : "", C_GOOD);
-                list_row(H_ROW + PRESET_COUNT + 1, cx, 300, 400, "DXVK (Vulkan)", perf_sel == (size_t)PRESET_COUNT + 1,
-                         perf_dxvk == 1 ? "In use" : !dxvk_ok ? "Not installed" : "", perf_dxvk == 1 ? C_GOOD : C_WARN);
+                for (k = 0; k < PERF_COUNT; ++k)
+                    list_row(H_ROW + k, x0, 240 + k * 58, 400, perf_name(k), (size_t)k == perf_sel,
+                             k == perf.preset ? "In use" : "", C_GOOD);
+                list_row(H_ROW + PR_DXVK, cx, 240, 400, "DXVK (Vulkan)", perf_sel == PR_DXVK,
+                         perf.d3d == PERF_D3D_DXVK || perf.d3d == PERF_D3D_DXVK_VKD3D ? "In use" : !dxvk_ok ? "Not installed" : "",
+                         perf.d3d == PERF_D3D_WINE ? C_WARN : C_GOOD);
+                list_row(H_ROW + PR_WINE, cx, 298, 400, "Wine Direct3D", perf_sel == PR_WINE, perf.d3d == PERF_D3D_WINE ? "In use" : "", C_GOOD);
+                list_row(H_ROW + PR_CAP30, cx, 356, 400, "Cap at 30 fps", perf_sel == PR_CAP30, perf.cap30 ? "On" : "Off", perf.cap30 ? C_GOOD : C_DIM);
+                list_row(H_ROW + PR_FSR, cx, 414, 400, "FSR upscaling", perf_sel == PR_FSR, perf.fsr ? "On" : "Off", perf.fsr ? C_GOOD : C_DIM);
                 {
                     const char *about;
-                    int y = 380;
+                    int y = 482;
                     focus = (int)perf_sel;
-                    if (focus < PRESET_COUNT) about = presets[focus].about;
-                    else if (focus == PRESET_COUNT) about = "Autorun's default. Works with the most games.";
-                    else about = dxvk_ok ? "Draws Direct3D 8 to 11 through Vulkan. Often faster in 3D games, but not always. Try both."
-                                         : "Autorun's DXVK files aren't on the SD card. Update Autorun's Windows DLLs first.";
-                    rrect(cx, y, 400, 214, 18, (SDL_Color){0, 0, 0, 110});
-                    text_wrap(f_small, cx + 20, y + 18, C_TEXT, 360, "%s", about);
-                    if (perf_preset == -1) text_wrap(f_tiny, cx + 20, y + 150, C_WARN, 360, "This game has its own Box64 settings. Picking a preset keeps them as .box64.txt.old.");
-                    else if (perf_preset == -2 || perf_dxvk < 0) text_wrap(f_tiny, cx + 20, y + 150, C_WARN, 360, "Some of this game's settings files couldn't be read.");
+                    if (focus < PERF_COUNT) about = perf_about(focus);
+                    else if (focus == PR_DXVK) about = dxvk_ok ? "Autorun's default: Direct3D 9 to 11 through Vulkan. Usually the fastest for 3D games."
+                                                              : "Autorun's DXVK files aren't on the SD card. Update Autorun's Windows DLLs first.";
+                    else if (focus == PR_WINE) about = "Wine's own Direct3D over OpenGL. Try it if a game draws wrong or won't start with DXVK.";
+                    else if (focus == PR_CAP30) about = "Steadier frame times in heavy games: 30 steady fps feels smoother than 25 to 40. Vulkan and DXVK games only.";
+                    else about = "Set the game to a lower resolution and FSR 1.0 sharpens it up to the screen. Vulkan and DXVK games only.";
+                    rrect(cx, y, 400, 118, 18, (SDL_Color){0, 0, 0, 110});
+                    text_wrap(f_tiny, cx + 18, y + 14, C_TEXT, 364, "%s", about);
                 }
-                text_wrap(f_tiny, x0, 612, C_FAINT, 820, "Untested on a real Switch. Presets apply when Autorun runs the game with Box64, not FEX. Saved beside the program as <name>.box64.txt and <name>.wine-nx.txt.");
+                if (perf.preset == -1)
+                    text_wrap(f_tiny, x0, 594, C_WARN, 820, "This game's speed settings were changed in Autorun's own menu. Picking a preset here replaces them.");
+                else if (perf.preset == -2)
+                    text_wrap(f_tiny, x0, 594, C_WARN, 820, "This game's settings file couldn't be read.");
+                text_wrap(f_tiny, x0, 618, C_FAINT, 820, "Untested on a real Switch. Used the next time the game starts. Saved in Autorun's own file beside the program, <name>.wine-nx.txt.");
                 {
                     static const char *const h[] = {"B", "Back", "A", "Use"};
                     hint_bar(h, 2);
                 }
-                if (tap >= H_ROW && tap < H_ROW + PRESET_COUNT + 2) { perf_sel = (size_t)(tap - H_ROW); down |= HidNpadButton_A; }
+                if (tap >= H_ROW && tap < H_ROW + PR_END) { perf_sel = (size_t)(tap - H_ROW); down |= HidNpadButton_A; }
+                row = perf_sel < (size_t)PERF_COUNT ? (int)perf_sel : (int)perf_sel - PR_DXVK;
                 if (down & HidNpadButton_AnyDown) {
-                    if (perf_sel + 1 < (size_t)PRESET_COUNT || perf_sel == (size_t)PRESET_COUNT) ++perf_sel;
+                    if (perf_sel < (size_t)PERF_COUNT) { if (perf_sel + 1 < (size_t)PERF_COUNT) ++perf_sel; }
+                    else if (perf_sel + 1 < (size_t)PR_END) ++perf_sel;
                 }
                 if (down & HidNpadButton_AnyUp) {
-                    if ((perf_sel > 0 && perf_sel < (size_t)PRESET_COUNT) || perf_sel == (size_t)PRESET_COUNT + 1) --perf_sel;
+                    if (perf_sel < (size_t)PERF_COUNT) { if (perf_sel > 0) --perf_sel; }
+                    else if (perf_sel > (size_t)PR_DXVK) --perf_sel;
                 }
-                if ((down & HidNpadButton_AnyRight) && perf_sel < (size_t)PRESET_COUNT) perf_sel = PRESET_COUNT + (perf_sel ? 1 : 0);
-                if ((down & HidNpadButton_AnyLeft) && perf_sel >= (size_t)PRESET_COUNT) perf_sel = perf_sel - PRESET_COUNT;
+                if ((down & HidNpadButton_AnyRight) && perf_sel < (size_t)PERF_COUNT) perf_sel = (size_t)(PR_DXVK + (row < PR_END - PR_DXVK ? row : PR_END - PR_DXVK - 1));
+                if ((down & HidNpadButton_AnyLeft) && perf_sel >= (size_t)PERF_COUNT) perf_sel = (size_t)row;
                 if (down & HidNpadButton_B) screen = S_PROPS;
                 else if (down & HidNpadButton_A) {
-                    if (perf_sel < (size_t)PRESET_COUNT) {
-                        if (set_preset(exe, (int)perf_sel, why, sizeof(why)) && !why[0])
-                            snprintf(why, sizeof(why), "%s is set. It's used the next time the game starts.", presets[perf_sel].name);
-                    } else {
-                        int on = perf_sel == (size_t)PRESET_COUNT + 1;
+                    if (perf_sel < (size_t)PERF_COUNT) {
+                        if (perf_set_preset(exe, (int)perf_sel, why, sizeof(why)) && !why[0])
+                            snprintf(why, sizeof(why), "%s is set. It's used the next time the game starts.", perf_name((int)perf_sel));
+                    } else if (perf_sel == PR_DXVK || perf_sel == PR_WINE) {
+                        int on = perf_sel == PR_DXVK;
                         if (on && !dxvk_ok) snprintf(why, sizeof(why), "DXVK isn't installed. Update Autorun's Windows DLLs first.");
-                        else if (!set_dxvk(exe, on)) snprintf(why, sizeof(why), "Couldn't save the graphics choice.");
+                        /* a game set to DXVK + VKD3D (Direct3D 12) stays so */
+                        else if (!perf_set_d3d(exe, on ? (perf.d3d == PERF_D3D_DXVK_VKD3D ? PERF_D3D_DXVK_VKD3D : PERF_D3D_DXVK) : PERF_D3D_WINE))
+                            snprintf(why, sizeof(why), "Couldn't save the graphics choice.");
                         else snprintf(why, sizeof(why), "%s is set. It's used the next time the game starts.", on ? "DXVK" : "Wine Direct3D");
+                    } else if (perf_sel == PR_CAP30) {
+                        if (!perf_set_cap30(exe, !perf.cap30)) snprintf(why, sizeof(why), "Couldn't save the frame cap.");
+                        else snprintf(why, sizeof(why), "30 fps cap %s. It's used the next time the game starts.", perf.cap30 ? "off" : "on");
+                    } else {
+                        if (!perf_set_fsr(exe, !perf.fsr)) snprintf(why, sizeof(why), "Couldn't save the upscaling choice.");
+                        else snprintf(why, sizeof(why), "FSR upscaling %s. It's used the next time the game starts.", perf.fsr ? "off" : "on");
                     }
                     perf_loaded = 0;
                     if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 5000; }
@@ -2668,6 +2534,8 @@ int main(int argc, char **argv)
         if (start_game) {
             char why[256] = "";
             start_game = 0;
+            /* a game's first start from SteamNX: the Fast preset, unless it has settings already */
+            if (ar.job == AUTORUN_IDLE && perf_auto(launch_exe)) steplog("perf: Fast preset set for app %u", (unsigned)play_app);
             if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
             else if (launch(launch_exe, why, sizeof(why))) {
                 steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
