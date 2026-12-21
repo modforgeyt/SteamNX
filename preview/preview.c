@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include "steam_provider.h"
 #include "steam_storage.h"
+#include "steam_cloud.h"
 #include "self_update.h"
 #include "autorun_setup.h"
 #include "news.h"
@@ -117,6 +118,17 @@ void steam_provider_download_status(struct steam_provider *p, struct steam_downl
 int steam_provider_uninstall(struct steam_provider *p, uint32_t a) { (void)p; (void)a; return 1; }
 void steam_provider_remove_status(struct steam_provider *p, struct steam_remove_view *o) { (void)p; memset(o, 0, sizeof(*o)); }
 int steam_provider_forget_install(struct steam_provider *p, uint32_t a) { (void)p; (void)a; return 1; }
+/* Cloud saves, scripted. The dates are made up. */
+static struct steam_cloud_view cloud;
+int steam_provider_cloud_sync(struct steam_provider *p, uint32_t a, int c)
+{
+    (void)p; (void)c;
+    cloud = (struct steam_cloud_view){.app_id = a, .state = STEAM_SYNC_WORKING, .done = 1, .total = 3};
+    return 1;
+}
+void steam_provider_cloud_status(struct steam_provider *p, struct steam_cloud_view *o) { (void)p; *o = cloud; }
+void steam_provider_cloud_forget(struct steam_provider *p) { (void)p; if (cloud.state != STEAM_SYNC_WORKING) memset(&cloud, 0, sizeof(cloud)); }
+void steam_cloud_mark_played(const char *r, uint32_t a) { (void)r; (void)a; }
 size_t steam_storage_installed(const char *r, struct steam_installed *o, size_t max)
 {
     /* Sample games for the preview's pretend SD card. */
@@ -193,7 +205,7 @@ enum news_state news_get(uint32_t app, struct news_item *out, size_t max, size_t
 }
 
 /* ---- the script: one step per frame ---- */
-enum { WAIT, SAVE, PRESS, SET_QR, SET_LIBRARY, SET_INSTALLED, AR_INSTALLING, AR_DONE, QUIT };
+enum { WAIT, SAVE, PRESS, SET_QR, SET_LIBRARY, SET_INSTALLED, AR_INSTALLING, AR_DONE, CLOUD_CHOOSE, QUIT };
 struct step { int op; long arg; const char *name; };
 #define W8 {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}
 #define W24 W8, W8, W8
@@ -223,6 +235,10 @@ static const struct step script[] = {
     {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_Minus, 0}, W24,
     {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8,
     {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "18-update"},
+    {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_AnyLeft, 0}, W8,
+    {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "19-cloud-syncing"},
+    {CLOUD_CHOOSE, 0, 0}, W24, {SAVE, 0, "20-cloud-choose"},
+    {PRESS, HidNpadButton_B, 0}, W8,
     {QUIT, 0, 0},
 };
 static size_t pc;
@@ -281,6 +297,12 @@ void preview_present(SDL_Renderer *r)
         arv.committing = 0;
         arv.present = arv.installed_now = 1;
         snprintf(arv.installed, sizeof(arv.installed), "sample-1");
+        break;
+    case CLOUD_CHOOSE:
+        cloud.state = STEAM_SYNC_CHOOSE;
+        cloud.conflicts = 2;
+        cloud.switch_time = (long long)time(NULL) - 2 * 86400LL;
+        cloud.cloud_time = (long long)time(NULL) - 3600LL;
         break;
     case QUIT: quitting = 1; break;
     default: break;

@@ -13,7 +13,8 @@ int steam_cm_send(struct steam_cm *, uint32_t type, uint64_t steamid, uint32_t s
 int steam_cm_tick(struct steam_cm *);
 unsigned int steam_cm_error(const struct steam_cm *);
 unsigned int steam_cm_last_type(const struct steam_cm *);
-enum steam_service { STEAM_SERVICE_OWNED,STEAM_SERVICE_MANIFEST_CODE,STEAM_SERVICE_SERVERS,STEAM_SERVICE_CDN_AUTH,STEAM_SERVICE_FAMILY_GROUP,STEAM_SERVICE_FAMILY_LIBRARY };
+enum steam_service { STEAM_SERVICE_OWNED,STEAM_SERVICE_MANIFEST_CODE,STEAM_SERVICE_SERVERS,STEAM_SERVICE_CDN_AUTH,STEAM_SERVICE_FAMILY_GROUP,STEAM_SERVICE_FAMILY_LIBRARY,
+    STEAM_SERVICE_CLOUD_CHANGELIST,STEAM_SERVICE_CLOUD_DOWNLOAD,STEAM_SERVICE_CLOUD_BEGIN_BATCH,STEAM_SERVICE_CLOUD_BEGIN_UPLOAD,STEAM_SERVICE_CLOUD_COMMIT_UPLOAD,STEAM_SERVICE_CLOUD_COMPLETE_BATCH };
 int steam_cm_call(struct steam_cm *,enum steam_service,uint64_t steamid,uint32_t session,uint64_t job,const void *body,size_t,struct steam_cm_message *);
 /* One part of a multi-part answer: 1 more parts follow, 0 last part, -1 bad. */
 typedef int (*steam_cm_part_fn)(void *,const struct steam_cm_message *);

@@ -10,6 +10,8 @@
 #include "steam_settings.h"
 #include "steam_storage.h"
 #include "steam_diagnostics.h"
+#include "steam_cloud.h"
+#include "steam_cloud_http.h"
 #include <SDL.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +34,8 @@ struct steam_provider {
     struct steam_remove_view remove_view;
     char vault_pass[128];int restore,save_session;struct steam_session_view vault;
     struct steam_cm *active_cm;uint64_t active_id;uint32_t active_session;unsigned int heartbeat;Uint32 last_heartbeat;
+    /* Steam Cloud: the game asked for and the choice for saves changed on both sides. */
+    uint32_t cloud_app;int cloud_choice;struct steam_cloud_view cloud;
 };
 /* Authentication rejection and protocol errors are never transport retries. */
 static int retry_transport(unsigned int error,unsigned int transport)
@@ -97,6 +101,57 @@ static void finish_discard(struct steam_provider *p)
 }
 static int discard_worker(void *opaque)
 {finish_discard(opaque);return 0;}
+/* ---------- Steam Cloud ---------- */
+struct cloud_context { struct steam_provider *p; struct steam_cm *cm; uint64_t id; uint32_t session; uint64_t *job; int background; };
+static int cloud_call(void *opaque,enum steam_cloud_call which,const void *body,size_t size,unsigned int *result,unsigned char **reply,size_t *reply_size)
+{
+    struct cloud_context *c=opaque;struct steam_cm_message m;
+    *reply=NULL;*reply_size=0;*result=0;
+    if(!steam_cm_call(c->cm,(enum steam_service)(STEAM_SERVICE_CLOUD_CHANGELIST+(int)which),c->id,c->session,++*c->job,body,size,&m))return 0;
+    *result=m.result;
+    if(m.body_size>STEAM_CM_PACKET_MAX)return 0;
+    if(!(*reply=malloc(m.body_size?m.body_size:1)))return 0;
+    if(m.body_size)memcpy(*reply,m.body,m.body_size);
+    *reply_size=m.body_size;
+    return 1;
+}
+static int cloud_tick(void *opaque)
+{
+    struct cloud_context *c=opaque;int other=0;
+    /* the after-sign-in pass gives way when a game is about to start */
+    if(c->background){SDL_LockMutex(c->p->mutex);other=c->p->cloud_app!=0;SDL_UnlockMutex(c->p->mutex);}
+    return !other&&connection_tick(c->p);
+}
+static int cloud_http(void *opaque,int method,const char *host,const char *path,const struct steam_cloud_header *h,size_t nh,
+                      const void *body,size_t size,unsigned char **out,size_t *out_size,size_t max)
+{return steam_cloud_https(method,host,path,h,nh,body,size,out,out_size,max,cloud_tick,opaque,"SteamNX/" STEAMNX_VERSION);}
+static void cloud_progress(void *opaque,unsigned int done,unsigned int total)
+{
+    struct cloud_context *c=opaque;if(c->background)return;
+    SDL_LockMutex(c->p->mutex);c->p->cloud.done=done;c->p->cloud.total=total;SDL_UnlockMutex(c->p->mutex);
+}
+static void cloud_run(struct steam_provider *p,struct steam_cm *cm,uint64_t id,uint32_t session,uint32_t cell,uint64_t *job,
+                      uint32_t app,int choice,int background,struct steam_cloud_result *res)
+{
+    struct steam_app *info=calloc(1,sizeof(*info));
+    struct steam_backend backend={.cm=cm,.account=id,.session=session,.cell_id=cell,.job=*job};
+    struct cloud_context ctx={p,cm,id,session,job,background};
+    struct steam_cloud_io io={&ctx,cloud_call,cloud_http,cloud_tick,cloud_progress};
+    struct steam_cloud_job cj={0};
+    char dir[512]="";
+    memset(res,0,sizeof(*res));
+    if(!info){res->error=STEAM_CLOUD_E_MEMORY;return;}
+    strcpy(backend.language,"english");
+    /* the game's save rules; without them only files the cloud lists are synced */
+    if(!steam_backend_app(&backend,app,info)){steplog("cloud: app %u rules not read, error %u",(unsigned)app,backend.error);info->cloud_count=0;}
+    *job=backend.job;
+    if(!steam_storage_directory(p->root,app,dir))dir[0]=0;
+    cj.root=p->root;cj.install_dir=dir;cj.app_id=app;cj.steam_id=id;cj.rules=info->cloud;cj.rule_count=info->cloud_count;
+    cj.choice=choice==1?STEAM_CLOUD_KEEP_SWITCH:choice==2?STEAM_CLOUD_KEEP_CLOUD:STEAM_CLOUD_ASK;
+    cj.machine="Nintendo Switch (SteamNX)";
+    steam_cloud_sync(&io,&cj,res);
+    free(info);
+}
 static int rsa_key(const struct steam_cm_message *m,char *mod,char *exp,uint64_t *stamp)
 {
     struct steam_wire_reader r={m->body,m->body_size,0,0};struct steam_wire_field f;unsigned int seen=0;int n;
@@ -205,11 +260,12 @@ authenticated:
     SDL_LockMutex(p->mutex);p->library_view.state=STEAM_LIBRARY_IDLE;SDL_UnlockMutex(p->mutex);
     steam_provider_refresh_library(p);
     last=SDL_GetTicks();
-    Uint32 scan_due=0;
+    Uint32 scan_due=0,cloud_due=0;int cloud_pass_done=0;
     while(!cancelled(p)) {
       finish_discard(p);
       int refresh;
-      uint32_t install_app, inspect_app, remove_app;
+      uint32_t install_app, inspect_app, remove_app, cloud_app;
+      int cloud_choice;
       char install_language[32];
       char vault_pass[128] = {0};
       int save;
@@ -242,6 +298,8 @@ authenticated:
         p->inspect_app = 0;
         remove_app = p->remove_app;
         p->remove_app = 0;
+        cloud_app = p->cloud_app;
+        cloud_choice = p->cloud_choice;
         SDL_UnlockMutex(p->mutex);
         if(refresh){
             struct steam_library replacement={0};unsigned int lib_error=0,family_error=0;
@@ -284,8 +342,44 @@ authenticated:
              * seconds later: the sign-in is saved and the home screen is up
              * first, and the list shown so far stays until this finishes. */
             if(!lib_error)scan_due=(SDL_GetTicks()+3000u)|1u;
+            if(!lib_error&&!cloud_pass_done)cloud_due=(SDL_GetTicks()+1500u)|1u;
         }
-        if(scan_due&&(Sint32)(SDL_GetTicks()-scan_due)>=0&&!install_app&&!inspect_app&&!remove_app){
+        /* A game about to start: its cloud saves first. */
+        if(cloud_app){
+            struct steam_cloud_result res;
+            cloud_run(p,cm,auth->steam_id,session,cell,&job,cloud_app,cloud_choice,0,&res);
+            SDL_LockMutex(p->mutex);
+            if(p->cloud.app_id==cloud_app){
+                p->cloud.state=!res.error?STEAM_SYNC_DONE:res.error==STEAM_CLOUD_E_CONFLICT?STEAM_SYNC_CHOOSE:STEAM_SYNC_FAILED;
+                p->cloud.error=res.error;p->cloud.downloaded=res.downloaded;p->cloud.uploaded=res.uploaded;
+                p->cloud.skipped=res.skipped;p->cloud.conflicts=res.conflicts;p->cloud.failed=res.failed;
+                p->cloud.switch_time=res.switch_time;p->cloud.cloud_time=res.cloud_time;
+                if(!res.error&&p->cloud.waiting_app==cloud_app){p->cloud.waiting_app=0;if(p->cloud.waiting)p->cloud.waiting--;}
+            }
+            p->cloud_app=0;
+            SDL_UnlockMutex(p->mutex);
+            if(steam_cm_error(cm))goto done;
+        }
+        /* Games played since SteamNX last ran: what they saved goes up now. */
+        if(cloud_due&&(Sint32)(SDL_GetTicks()-cloud_due)>=0&&!install_app&&!inspect_app&&!remove_app&&!cloud_app&&p->root[0]){
+            uint32_t played[32];size_t n=steam_cloud_played(p->root,played,32),k;
+            unsigned int waiting=0;uint32_t waiting_app=0;
+            cloud_due=0;cloud_pass_done=1;
+            steplog("cloud: %u games to sync after play",(unsigned)n);
+            SDL_LockMutex(p->mutex);p->cloud.pass_running=1;SDL_UnlockMutex(p->mutex);
+            for(k=0;k<n;++k){
+                struct steam_cloud_result res;int stop;
+                SDL_LockMutex(p->mutex);stop=p->cloud_app!=0||p->install_app||p->inspect_app||p->remove_app;SDL_UnlockMutex(p->mutex);
+                if(stop){cloud_pass_done=0;cloud_due=(SDL_GetTicks()+2000u)|1u;break;}
+                cloud_run(p,cm,auth->steam_id,session,cell,&job,played[k],0,1,&res);
+                if(!res.error)steam_cloud_clear_played(p->root,played[k]);
+                else if(res.error==STEAM_CLOUD_E_CONFLICT){++waiting;if(!waiting_app)waiting_app=played[k];}
+                if(steam_cm_error(cm))break;
+            }
+            SDL_LockMutex(p->mutex);p->cloud.pass_running=0;p->cloud.waiting=waiting;p->cloud.waiting_app=waiting_app;SDL_UnlockMutex(p->mutex);
+            if(steam_cm_error(cm))goto done;
+        }
+        if(scan_due&&(Sint32)(SDL_GetTicks()-scan_due)>=0&&!install_app&&!inspect_app&&!remove_app&&!cloud_due){
             scan_due=0;
             {
                 unsigned char *licenses=NULL;size_t licenses_size=0;
@@ -515,6 +609,8 @@ static void disconnect(struct steam_provider *p)
     p->auto_attempts = 0;
     p->inspect_app = 0;
     p->remove_app = 0;
+    p->cloud_app = 0;
+    memset(&p->cloud, 0, sizeof(p->cloud));
     memset(&p->app_view, 0, sizeof(p->app_view));
     memset(&p->remove_view, 0, sizeof(p->remove_view));
     memset(&p->download, 0, sizeof(p->download));
@@ -850,4 +946,28 @@ void steam_provider_remove_status(struct steam_provider *p,
   SDL_LockMutex(p->mutex);
   *out = p->remove_view;
   SDL_UnlockMutex(p->mutex);
+}
+
+int steam_provider_cloud_sync(struct steam_provider *p,uint32_t app,int choice)
+{
+    int ok=0;
+    if(!p||!app||choice<0||choice>2)return 0;
+    SDL_LockMutex(p->mutex);
+    if(p->view.state==STEAM_ONLINE&&p->root[0]&&!p->cloud_app&&!p->install_app&&!p->remove_view.busy&&
+       !steam_download_active(p->download.state)){
+        unsigned int waiting=p->cloud.waiting;uint32_t waiting_app=p->cloud.waiting_app;int pass=p->cloud.pass_running;
+        p->cloud_app=app;p->cloud_choice=choice;
+        p->cloud=(struct steam_cloud_view){.app_id=app,.state=STEAM_SYNC_WORKING,.waiting=waiting,.waiting_app=waiting_app,.pass_running=pass};
+        ok=1;
+    }
+    SDL_UnlockMutex(p->mutex);
+    return ok;
+}
+void steam_provider_cloud_status(struct steam_provider *p,struct steam_cloud_view *out)
+{SDL_LockMutex(p->mutex);*out=p->cloud;SDL_UnlockMutex(p->mutex);}
+void steam_provider_cloud_forget(struct steam_provider *p)
+{
+    SDL_LockMutex(p->mutex);
+    if(p->cloud.state!=STEAM_SYNC_WORKING){p->cloud.state=STEAM_SYNC_IDLE;p->cloud.app_id=0;}
+    SDL_UnlockMutex(p->mutex);
 }

@@ -100,6 +100,32 @@ static int leaf(struct kv *k, unsigned int depth, const char *value) {
   uint64_t id, v;
   size_t i;
   struct steam_depot *d;
+  /* Auto-Cloud: ufs/savefiles/<n>/{root,path,pattern,recursive,platforms}. */
+  if (depth >= 4 && !strcmp(k->path[1], "ufs") && !strcmp(k->path[2], "savefiles")) {
+    struct steam_cloud_rule *r = NULL;
+    for (i = 0; i < a->cloud_count; ++i)
+      if (!strcmp(a->cloud_key[i], k->path[3])) { r = a->cloud + i; break; }
+    if (!r) {
+      if (a->cloud_count == STEAM_CLOUD_RULES || strlen(k->path[3]) >= sizeof(a->cloud_key[0]))
+        return 1; /* more rules than kept: the rest are left out */
+      strcpy(a->cloud_key[a->cloud_count], k->path[3]);
+      r = a->cloud + a->cloud_count++;
+      memset(r, 0, sizeof(*r));
+    }
+    if (depth == 4) {
+      char *out = !strcmp(key, "root") ? r->root : !strcmp(key, "path") ? r->path : !strcmp(key, "pattern") ? r->pattern : NULL;
+      size_t cap = out == r->root ? sizeof(r->root) : out == r->path ? sizeof(r->path) : sizeof(r->pattern);
+      if (out) {
+        if (strlen(value) >= cap) r->bad = 1; /* too long: the rule is left out */
+        else strcpy(out, value);
+      }
+      if (!strcmp(key, "recursive")) r->recursive = strcmp(value, "0") != 0 && strcmp(value, "false") != 0;
+      if (!strcmp(key, "platforms")) { r->platforms = 1; r->windows |= token(value, "windows") || token(value, "all"); }
+    } else if (depth == 5 && !strcmp(k->path[4], "platforms")) {
+      r->platforms = 1; r->windows |= token(value, "windows") || token(value, "all");
+    }
+    return 1;
+  }
   if (!strcmp(key,"installscript") &&
       ((depth==2 && !strcmp(k->path[1],"extended")) ||
        (depth==3 && !strcmp(k->path[1],"common") && !strcmp(k->path[2],"extended")))) {

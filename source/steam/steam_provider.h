@@ -46,6 +46,19 @@ enum steam_status { STEAM_OFFLINE,STEAM_CONNECTING,STEAM_AUTHENTICATING,STEAM_NE
     STEAM_CONFIRM_DEVICE,STEAM_LOGGING_ON,STEAM_ONLINE,STEAM_ERROR };
 struct steam_status_view { enum steam_status state; unsigned int error,guard_type; uint64_t steam_id;
     unsigned int failed_stage,cm_type,transport_error; };
+/* SteamNX: Steam Cloud saves. A sync for one game before it starts; the
+ * games played since the last start sync by themselves after sign-in. */
+enum steam_sync_state { STEAM_SYNC_IDLE, STEAM_SYNC_WORKING, STEAM_SYNC_DONE, STEAM_SYNC_CHOOSE, STEAM_SYNC_FAILED };
+struct steam_cloud_view { uint32_t app_id; enum steam_sync_state state;
+    unsigned int error,done,total,downloaded,uploaded,skipped,conflicts,failed;
+    long long switch_time,cloud_time;
+    /* games whose saves differ on both sides, found by the after-sign-in sync */
+    unsigned int waiting; uint32_t waiting_app; int pass_running; };
+/* choice: 0 ask when both sides changed, 1 keep the Switch's, 2 keep the cloud's.
+ * 0 when not signed in or a download is running. */
+int steam_provider_cloud_sync(struct steam_provider *,uint32_t app,int choice);
+void steam_provider_cloud_status(struct steam_provider *,struct steam_cloud_view *);
+void steam_provider_cloud_forget(struct steam_provider *);
 struct steam_provider *steam_provider_create(void);
 void steam_provider_destroy(struct steam_provider *);
 int steam_provider_login(struct steam_provider *,const char *,const char *);

@@ -72,6 +72,31 @@ Update.
    Wi-Fi and battery.
 6. **Properties > Performance** picks a speed preset and the graphics path
    for one game. See "Every game you own" and "Performance" below.
+7. **Controller:** every screen works with the D-pad or left stick, **A**,
+   **B** to go back and **+** to exit (it asks first while a download runs).
+   Handheld, attached or detached Joy-Cons and a Pro Controller all work,
+   whichever player number the Switch gave them. Touch works too.
+
+## Cloud saves
+
+When you're signed in, **Play** first syncs the game's Steam Cloud saves:
+saves that changed in the cloud (from your PC or Steam Deck) come down before
+the game starts. SteamNX closes when the game starts, so what the game saves
+goes up the next time SteamNX starts and you're signed in.
+
+- If the saves changed both on the Switch and in the cloud, SteamNX asks:
+  **Keep this Switch's saves**, **Keep the cloud saves** or **Decide later**
+  (plays without syncing). It shows which side is newer.
+- Before anything is replaced, on the Switch or in the cloud, a copy is kept
+  in `sdmc:/switch/wine/steam/cloud-backups/<game number>/<date-time>/`
+  (`switch/` and `cloud/`). The last 10 syncs that replaced something are kept.
+- Nothing is ever deleted from Steam Cloud.
+- It works for games that use Steam's automatic cloud saves (Steam Auto-Cloud,
+  where Steam lists the save folders). Games that save through Steam itself
+  (steam_api) need the Steam client and are left alone, and so are encrypted
+  cloud files. Playing without signing in doesn't sync; those saves go up the
+  next time you sign in.
+- Limits: 32 MB a file, 256 MB a game.
 
 ## Every game you own
 
@@ -191,7 +216,8 @@ close straight away, and did sound and the controller work.
   if the game only ships the DLL, the game page says it may still look for
   Steam.
 - Steam Workshop isn't supported: most Workshop games load mods through the
-  Steam client. No cloud saves, achievements or Steam friends/online.
+  Steam client. No achievements or Steam friends/online. Cloud saves only
+  for games that use Steam Auto-Cloud (see "Cloud saves").
 - Only games with a Windows version can be installed and started.
 
 ## Where things go
@@ -210,6 +236,9 @@ close straight away, and did sound and the controller work.
 - SteamNX itself: `sdmc:/switch/SteamNX/SteamNX.nro`, the previous version
   as `SteamNX.nro.bak` after an update, and the step log `log.txt` /
   `log-previous.txt`.
+- Cloud saves: each game's sync record `sdmc:/switch/wine/steam/cloud/<game
+  number>.state` (file names and SHA-1s), `<game number>.played` until its
+  saves go up, and the copies in `sdmc:/switch/wine/steam/cloud-backups/`.
 - Saved sign-in, only if "Stay signed in" is Yes:
   `sdmc:/switch/wine/steam-session.vault`.
 
@@ -235,6 +264,14 @@ close straight away, and did sound and the controller work.
   holds only the game's number, never your account or sign-in. Posts are
   shown as plain text: HTML, BBCode, pictures, video and links are stripped,
   nothing in a post is opened or run, and news is kept in memory only.
+- Cloud saves use your own signed-in session. File transfers go only to the
+  storage address Steam gives for each file, over HTTPS with certificate
+  checks on, no redirects; those signed addresses are never logged. Each
+  downloaded file must match the SHA-1 Steam lists for it. A file name from
+  Steam is used only if it is under one of the save folders Steam's own rules
+  name (AppData, Documents, Saved Games or the game's folder) with no `..`,
+  drive or absolute path. A copy of anything about to be replaced is kept
+  first, and nothing is deleted in the cloud.
 - The app downloads only games your account (or your Steam Family) owns. It
   contains no DRM bypass and no steam_api replacement.
 - Autorun is installed with Autorun's own updater and installer code. The

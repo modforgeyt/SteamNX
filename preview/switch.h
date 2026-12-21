@@ -27,6 +27,7 @@ enum { HidNpadButton_A = 1, HidNpadButton_B = 2, HidNpadButton_X = 4, HidNpadBut
        HidNpadButton_AnyLeft = 4096, HidNpadButton_AnyRight = 8192 };
 static inline void padConfigureInput(int a, int b) { (void)a; (void)b; }
 static inline void padInitializeDefault(PadState *p) { (void)p; }
+static inline void padInitializeAny(PadState *p) { (void)p; }
 void padUpdate(PadState *);
 u64 padGetButtonsDown(PadState *);
 u64 padGetButtons(PadState *);

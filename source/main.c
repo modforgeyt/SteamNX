@@ -36,6 +36,7 @@
 #include "qrcodegen.h"
 #include "self_update.h"
 #include "steam_provider.h"
+#include "steam_cloud.h"
 #include "steam_storage.h"
 #include "ui.h"
 #include "steplog.h"
@@ -1026,7 +1027,7 @@ static void feed_build(const uint32_t *apps, size_t n)
 #define POST_PITCH 160
 
 /* ---------- app ---------- */
-enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE };
+enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE, S_CLOUD };
 enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL };
 enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS };
 static const char *const act_label[] = {"Play", "Install", "Resume download", "Pause", "Resume", "Start over",
@@ -1050,6 +1051,10 @@ int main(int argc, char **argv)
     enum screen screen = S_SIGNIN, back = S_LIBRARY, ar_back = S_SIGNIN, up_back = S_HOME;
     int up_sel = 0, up_told = 0, si_sel = 0, si_started = 0, si_error = 0, off_sel = 0;
     Uint32 inst_at = 0;
+    /* Starting a game: its cloud saves first when signed in (S_CLOUD). */
+    int want_play = 0, start_game = 0, ask_exit = 0, cl_sel = 0, cl_note = 0, cl_told = 0;
+    uint32_t play_app = 0;
+    enum screen play_back = S_GAME;
     float off_scroll = 0, off_scroll_to = 0;
     static struct steam_installed inst[256];
     size_t inst_n = 0;
@@ -1088,8 +1093,10 @@ int main(int argc, char **argv)
     sys.psm = R_SUCCEEDED(psmInitialize());
     sys.nifm = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    padInitializeDefault(&pad);
+    /* Any controller works: handheld, attached or detached Joy-Cons, a Pro
+     * Controller, whichever player number the Switch gave it. */
+    padConfigureInput(8, HidNpadStyleSet_NpadStandard);
+    padInitializeAny(&pad);
     steplog("services: psm %d nifm %d", sys.psm, sys.nifm);
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) || TTF_Init()) { steplog("SDL start failed"); return 1; }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
@@ -1408,7 +1415,7 @@ int main(int argc, char **argv)
                 }
             }
             if (down & HidNpadButton_Minus) { ar_back = S_SIGNIN; screen = S_AUTORUN; ar_sel = 0; }
-            if (down & HidNpadButton_Plus) quit = 1;
+            if (down & HidNpadButton_Plus) ask_exit = 1;
         } else if (screen == S_OFFLINE) {
             /* Installed games without signing in: playing needs only the
              * files on the SD card and Autorun. */
@@ -1459,12 +1466,14 @@ int main(int argc, char **argv)
                         if (base && !strcasecmp(base + 1, "quake3.exe") && !cur[0]) write_args(exe, QUAKE3_ARGS);
                     }
                     snprintf(launch_exe, sizeof(launch_exe), "%s", exe);
+                    play_app = app;
+                    play_back = S_OFFLINE;
                     if (steam_api_use(exe) == STEAM_API_REQUIRED) { confirm = C_LAUNCH_STEAMAPI; back = S_OFFLINE; screen = S_CONFIRM; dlg_sel = 0; }
-                    else if (launch(exe, why, sizeof(why))) { recent_add(app); quit = 1; }
+                    else want_play = 1;
                 }
                 if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
             }
-            if (down & HidNpadButton_Plus) quit = 1;
+            if (down & HidNpadButton_Plus) ask_exit = 1;
         } else if (screen == S_LIBRARY) {
             int t = tab < 0 ? 0 : tab, x, k;
             size_t n = tab_n[t], *list = tab_list[t], r0, end;
@@ -1823,6 +1832,7 @@ int main(int argc, char **argv)
             }
             if ((down & HidNpadButton_AnyUp) && news_sel > 0) --news_sel;
             if ((down & HidNpadButton_AnyDown) && news_sel + 1 < n) ++news_sel;
+            if (down & HidNpadButton_Plus) ask_exit = 1;
             if (down & HidNpadButton_B) screen = news_back;
             else if ((down & HidNpadButton_A) && n) {
                 article = feed[news_sel];
@@ -1870,7 +1880,131 @@ int main(int argc, char **argv)
                 if (maxs > 0) hint_bar(h, 4);
                 else hint_bar(h2, 2);
             }
+            if (down & HidNpadButton_Plus) ask_exit = 1;
             if (down & HidNpadButton_B) screen = article_back;
+        } else if (screen == S_CLOUD) {
+            /* Cloud saves before a game starts. Everything here works with the
+             * D-pad and A, B to go back, or by touch. */
+            enum { CL_SWITCH, CL_CLOUD, CL_LATER, CL_PLAY, CL_RETRY, CL_CANCEL };
+            struct steam_cloud_view cv;
+            const struct steam_game *cg = find_game(play_app);
+            const char *gname = cg ? cg->name : game.app_id == play_app ? game.name : "this game";
+            int rows[4], nrows = 0, k, y = 0, busy = 0;
+            char line[256], sw[32], cl[32];
+            steam_provider_cloud_status(p, &cv);
+            backdrop(play_app, 200);
+            if (cg) WANT(cg);
+            top_bar("", 0, dl_name, &dl);
+            fill(0, 0, SW, SH, (SDL_Color){0, 0, 0, 120});
+            k = !(cl_note || st.state != STEAM_ONLINE || cv.app_id != play_app) &&
+                (cv.state == STEAM_SYNC_WORKING || cv.state == STEAM_SYNC_DONE) ? 340 : 480; /* no choices: a shorter box */
+            shadow(190, 120, 900, k, 28, 180);
+            rrect(190, 120, 900, k, 28, (SDL_Color){30, 34, 42, 252});
+            if (cl_note || st.state != STEAM_ONLINE || cv.app_id != play_app) {
+                text(f_big, 240, 160, C_TEXT, AL_LEFT, 800, "Cloud saves can't sync right now");
+                text_wrap(f_mid, 240, 214, C_DIM, 800, "%s",
+                          dl.app_id && steam_download_active(dl.state)
+                              ? "A download is running, and cloud saves sync only when it's done. If you play now, what the game saves goes up the next time SteamNX starts."
+                          : st.state == STEAM_ONLINE
+                              ? "Another game's saves are still syncing. Try again in a moment, or play now and what the game saves goes up the next time SteamNX starts."
+                              : "SteamNX isn't connected to Steam. If you play now, what the game saves goes up the next time SteamNX starts.");
+                rows[nrows++] = CL_PLAY;
+                rows[nrows++] = CL_CANCEL;
+            } else if (cv.state == STEAM_SYNC_WORKING) {
+                busy = 1;
+                spinner(256, 178, 18);
+                text(f_big, 290, 160, C_TEXT, AL_LEFT, 760, "Syncing cloud saves");
+                text_wrap(f_mid, 240, 214, C_DIM, 800, "Getting the saves for %s from Steam Cloud before it starts.", gname);
+                if (cv.total) snprintf(line, sizeof(line), "%u of %u files", cv.done < cv.total ? cv.done : cv.total, cv.total);
+                else snprintf(line, sizeof(line), "Checking which saves changed...");
+                text(f_small, 240, 330, C_TEXT, AL_LEFT, 800, "%s", line);
+                if (cv.total) {
+                    rrect(240, 372, 800, 10, 5, (SDL_Color){255, 255, 255, 30});
+                    rrect(240, 372, (int)(800.0 * (cv.done < cv.total ? cv.done : cv.total) / cv.total), 10, 5, C_ACCENT);
+                }
+                text_wrap(f_tiny, 240, 410, C_FAINT, 800, "Before anything is replaced, on this Switch or in the cloud, a copy is kept on the SD card.");
+            } else if (cv.state == STEAM_SYNC_DONE) {
+                if (!start_game) {
+                    start_game = 1;
+                    steam_provider_cloud_forget(p);
+                    screen = play_back;
+                }
+                text(f_big, 240, 160, C_TEXT, AL_LEFT, 800, "Starting %s...", gname);
+            } else if (cv.state == STEAM_SYNC_CHOOSE) {
+                news_date(cv.switch_time, sw);
+                news_date(cv.cloud_time, cl);
+                text(f_big, 240, 150, C_TEXT, AL_LEFT, 800, "Which saves do you want to keep?");
+                y = 198 + text_wrap(f_small, 240, 198, C_DIM, 800,
+                    "The saves for %s changed on this Switch and in Steam Cloud since they last matched. Whichever you replace is copied to the SD card first.", gname);
+                snprintf(line, sizeof(line), "This Switch: %s%s     Steam Cloud: %s%s", sw[0] ? sw : "unknown",
+                         cv.switch_time > cv.cloud_time ? " (newer)" : "", cl[0] ? cl : "unknown", cv.cloud_time > cv.switch_time ? " (newer)" : "");
+                text(f_small, 240, y + 8, C_TEXT, AL_LEFT, 800, "%s", line);
+                rows[nrows++] = CL_SWITCH;
+                rows[nrows++] = CL_CLOUD;
+                rows[nrows++] = CL_LATER;
+                rows[nrows++] = CL_CANCEL;
+            } else {
+                const char *why;
+                switch (cv.error) {
+                case STEAM_CLOUD_E_LIST: why = "Steam didn't send the list of cloud saves."; break;
+                case STEAM_CLOUD_E_TOO_BIG: why = "This game's cloud saves are bigger than SteamNX handles (32 MB a file, 256 MB in all)."; break;
+                case STEAM_CLOUD_E_BACKUP: why = "SteamNX couldn't keep a copy of the saves first, so nothing was changed. Check that the SD card has free space."; break;
+                case STEAM_CLOUD_E_STOPPED: why = "The connection to Steam ended during the sync. Files already synced are kept."; break;
+                case STEAM_CLOUD_E_DOWNLOAD: why = "Some cloud saves didn't download. The rest are done, and a copy of anything replaced is on the SD card."; break;
+                case STEAM_CLOUD_E_UPLOAD: why = "Some saves didn't upload. SteamNX tries again the next time it starts."; break;
+                case STEAM_CLOUD_E_STATE: why = "SteamNX couldn't write its sync record on the SD card."; break;
+                default: why = "Something went wrong during the sync."; break;
+                }
+                text(f_big, 240, 160, C_TEXT, AL_LEFT, 800, "Cloud saves didn't sync");
+                k = text_wrap(f_mid, 240, 214, C_DIM, 800, "%s", why);
+                text(f_tiny, 240, 230 + k, C_FAINT, AL_LEFT, 0, "Error %u", cv.error);
+                rows[nrows++] = CL_RETRY;
+                rows[nrows++] = CL_PLAY;
+                rows[nrows++] = CL_CANCEL;
+            }
+            if (cl_sel >= nrows) cl_sel = nrows ? nrows - 1 : 0;
+            for (k = 0; k < nrows; ++k) {
+                static const char *const label[] = {"Keep this Switch's saves", "Keep the cloud saves", "Decide later", "Play anyway", "Try again", "Cancel"};
+                static const char *const tag[] = {"Uploads them", "Downloads them", "Play without syncing", "", "", ""};
+                list_row(H_ROW + k, 240, 600 - 40 - (nrows - k) * 62, 800, label[rows[k]], k == cl_sel, tag[rows[k]], C_DIM);
+            }
+            {
+                static const char *const h[] = {"B", "Back", "A", "OK"};
+                static const char *const h2[] = {"B", "Back"};
+                if (nrows) hint_bar(h, 2);
+                else hint_bar(h2, 1);
+            }
+            if (tap >= H_ROW && tap < H_ROW + nrows) { cl_sel = tap - H_ROW; down |= HidNpadButton_A; }
+            if (nrows && (down & HidNpadButton_AnyUp)) cl_sel = cl_sel ? cl_sel - 1 : nrows - 1;
+            if (nrows && (down & HidNpadButton_AnyDown)) cl_sel = cl_sel + 1 < nrows ? cl_sel + 1 : 0;
+            if (down & HidNpadButton_Plus) ask_exit = 1;
+            if (down & HidNpadButton_B) {
+                /* a sync under way goes on by itself; Play again picks it up */
+                if (!busy) steam_provider_cloud_forget(p);
+                screen = play_back;
+            } else if ((down & HidNpadButton_A) && nrows && screen == S_CLOUD) {
+                switch (rows[cl_sel]) {
+                case CL_SWITCH:
+                case CL_CLOUD:
+                    cl_note = !steam_provider_cloud_sync(p, play_app, rows[cl_sel] == CL_SWITCH ? 1 : 2);
+                    cl_sel = 0;
+                    break;
+                case CL_RETRY:
+                    cl_note = !steam_provider_cloud_sync(p, play_app, 0);
+                    cl_sel = 0;
+                    break;
+                case CL_LATER:
+                case CL_PLAY:
+                    steam_provider_cloud_forget(p);
+                    start_game = 1;
+                    screen = play_back;
+                    break;
+                default:
+                    steam_provider_cloud_forget(p);
+                    screen = play_back;
+                    break;
+                }
+            }
         } else if (screen == S_CONFIRM) {
             static const char *const title[] = {"", "Log out?", "Uninstall this game?", "Delete the download?", "Verify and update?",
                                                 "Not much free space", "This game needs Steam", "A download is running"};
@@ -1931,7 +2065,7 @@ int main(int argc, char **argv)
                     break;
                 case C_LAUNCH_STEAMAPI:
                     if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
-                    else if (launch(launch_exe, why, sizeof(why))) { recent_add(game.app_id); quit = 1; }
+                    else { if (!play_app) play_app = game.app_id; want_play = 1; }
                     break;
                 case C_EXIT_DL: quit = 1; break;
                 default: break;
@@ -2022,7 +2156,7 @@ int main(int argc, char **argv)
                 }
                 }
             }
-            if (down & HidNpadButton_Plus) quit = 1;
+            if (down & HidNpadButton_Plus) ask_exit = 1;
         } else if (screen == S_AUTORUN) {
             /* Install or update Autorun, the Windows game runner. */
             enum { AR_INSTALL = 1, AR_CHECK = 2, AR_CANCEL = 3 };
@@ -2112,7 +2246,7 @@ int main(int argc, char **argv)
                 case AR_CANCEL: autorun_setup_cancel(); break;
                 }
             }
-            if (down & HidNpadButton_Plus) quit = 1;
+            if (down & HidNpadButton_Plus) ask_exit = 1;
         } else {
             struct steam_app_view av;
             struct steam_remove_view rv;
@@ -2360,8 +2494,10 @@ int main(int argc, char **argv)
                                 if (base && !strcasecmp(base + 1, "quake3.exe") && !cur[0]) write_args(exe, QUAKE3_ARGS);
                             }
                             snprintf(launch_exe, sizeof(launch_exe), "%s", exe);
+                            play_app = game.app_id;
+                            play_back = S_GAME;
                             if (steamapi == STEAM_API_REQUIRED) { confirm = C_LAUNCH_STEAMAPI; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; }
-                            else if (launch(exe, why, sizeof(why))) { recent_add(game.app_id); quit = 1; }
+                            else want_play = 1;
                             if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
                         }
                         break;
@@ -2514,6 +2650,48 @@ int main(int argc, char **argv)
             if ((down & HidNpadButton_Plus) && screen != S_CONFIRM) {
                 if (active) { confirm = C_EXIT_DL; back = screen; screen = S_CONFIRM; dlg_sel = 0; }
                 else quit = 1;
+            }
+        }
+
+        /* Play: the game's cloud saves first when signed in, then Autorun. */
+        if (want_play) {
+            struct steam_cloud_view cv;
+            want_play = 0;
+            steam_provider_cloud_status(p, &cv);
+            if (st.state == STEAM_ONLINE) {
+                cl_sel = 0;
+                cl_note = 0;
+                if (!(cv.app_id == play_app && cv.state == STEAM_SYNC_WORKING)) cl_note = !steam_provider_cloud_sync(p, play_app, 0);
+                screen = S_CLOUD;
+            } else start_game = 1;
+        }
+        if (start_game) {
+            char why[256] = "";
+            start_game = 0;
+            if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
+            else if (launch(launch_exe, why, sizeof(why))) {
+                steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
+                recent_add(play_app);
+                quit = 1;
+            }
+            if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
+        }
+        /* + leaves from every screen, asking first while a download runs. */
+        if (ask_exit) {
+            ask_exit = 0;
+            if (screen != S_CONFIRM && dl.app_id && steam_download_active(dl.state)) { confirm = C_EXIT_DL; back = screen; screen = S_CONFIRM; dlg_sel = 0; }
+            else if (screen != S_CONFIRM) quit = 1;
+        }
+        /* Saves that changed on both sides, found after sign-in. */
+        {
+            struct steam_cloud_view cv;
+            steam_provider_cloud_status(p, &cv);
+            if (!cl_told && cv.waiting && (screen == S_HOME || screen == S_LIBRARY) && (Sint32)(toast_until - now) <= 0) {
+                const struct steam_game *wg = find_game(cv.waiting_app);
+                cl_told = 1;
+                if (cv.waiting == 1 && wg) snprintf(toast, sizeof(toast), "The saves for %s changed here and in Steam Cloud. Press Play on it to choose which to keep.", wg->name);
+                else snprintf(toast, sizeof(toast), "Saves for %u games changed here and in Steam Cloud. Press Play on each to choose which to keep.", cv.waiting);
+                toast_until = now + 8000;
             }
         }
 

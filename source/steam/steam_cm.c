@@ -200,7 +200,8 @@ static int request(struct steam_cm *c,uint32_t type,const char *method,uint64_t 
 }
 int steam_cm_call(struct steam_cm *c,enum steam_service method,uint64_t id,uint32_t session,uint64_t job,const void *body,size_t size,struct steam_cm_message *reply)
 {
-    static const char *const names[]={"Player.GetOwnedGames#1","ContentServerDirectory.GetManifestRequestCode#1","ContentServerDirectory.GetServersForSteamPipe#1","ContentServerDirectory.GetCDNAuthToken#1","FamilyGroups.GetFamilyGroupForUser#1","FamilyGroups.GetSharedLibraryApps#1"};
+    static const char *const names[]={"Player.GetOwnedGames#1","ContentServerDirectory.GetManifestRequestCode#1","ContentServerDirectory.GetServersForSteamPipe#1","ContentServerDirectory.GetCDNAuthToken#1","FamilyGroups.GetFamilyGroupForUser#1","FamilyGroups.GetSharedLibraryApps#1",
+        "Cloud.GetAppFileChangelist#1","Cloud.ClientFileDownload#1","Cloud.BeginAppUploadBatch#1","Cloud.ClientBeginFileUpload#1","Cloud.ClientCommitFileUpload#1","Cloud.CompleteAppUploadBatchBlocking#1"};
     if((unsigned int)method>=sizeof(names)/sizeof(names[0]))return 0;
     return request(c,151,names[method],id,session,job,body,size,reply);
 }
