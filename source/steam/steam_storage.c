@@ -7,6 +7,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ctype.h>
+#include <stdlib.h>
+#include <strings.h>
 static int dir(const char *p, int create) {
   struct stat s;
   if (!lstat(p, &s))
@@ -311,4 +314,35 @@ unsigned int steam_storage_discard(const char *root, uint32_t app,
   }
   *filesystem_error = (unsigned int)error;
   return error ? 3112 : 0;
+}
+
+/* Installed games from the SD card alone, for use before sign-in: each
+ * steam/installed/<appid>.path whose folder still has a matching Autorun
+ * marker. The name is the game's folder name. */
+static int by_name(const void *a, const void *b) {
+  return strcasecmp(((const struct steam_installed *)a)->name, ((const struct steam_installed *)b)->name);
+}
+size_t steam_storage_installed(const char *root, struct steam_installed *out, size_t max) {
+  char p[512], directory[512];
+  DIR *d;
+  struct dirent *e;
+  size_t n = 0;
+  int len = snprintf(p, sizeof(p), "%s/steam/installed", root);
+  if (!out || !max || len < 0 || (size_t)len >= sizeof(p) || !(d = opendir(p)))
+    return 0;
+  while (n < max && (e = readdir(d))) {
+    char *end;
+    unsigned long id = strtoul(e->d_name, &end, 10);
+    const char *slash;
+    if (!id || id > 0x7fffffffUL || strcmp(end, ".path") || !isdigit((unsigned char)e->d_name[0]) ||
+        !steam_storage_directory(root, (uint32_t)id, directory))
+      continue;
+    slash = strrchr(directory, '/');
+    out[n].app_id = (uint32_t)id;
+    snprintf(out[n].name, sizeof(out[n].name), "%.191s", slash ? slash + 1 : directory);
+    ++n;
+  }
+  closedir(d);
+  qsort(out, n, sizeof(*out), by_name);
+  return n;
 }

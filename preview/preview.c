@@ -117,6 +117,15 @@ void steam_provider_download_status(struct steam_provider *p, struct steam_downl
 int steam_provider_uninstall(struct steam_provider *p, uint32_t a) { (void)p; (void)a; return 1; }
 void steam_provider_remove_status(struct steam_provider *p, struct steam_remove_view *o) { (void)p; memset(o, 0, sizeof(*o)); }
 int steam_provider_forget_install(struct steam_provider *p, uint32_t a) { (void)p; (void)a; return 1; }
+size_t steam_storage_installed(const char *r, struct steam_installed *o, size_t max)
+{
+    /* Sample games for the preview's pretend SD card. */
+    static const struct steam_installed sample[] = {{504230, "Celeste"}, {2200, "Quake 3 Arena"}, {413150, "Stardew Valley"}};
+    size_t n = 0;
+    (void)r;
+    for (; n < max && n < sizeof(sample) / sizeof(sample[0]); ++n) o[n] = sample[n];
+    return n;
+}
 int steam_install_present(const char *r, uint32_t a) { (void)r; return a == 2200 && installed_q3; }
 int steam_storage_directory(const char *r, uint32_t a, char out[512])
 { (void)r; if (a != 2200 || !installed_q3) return 0; snprintf(out, 512, "%s", GAME_DIR); return 1; }
@@ -135,7 +144,7 @@ void autorun_setup_cancel(void) { }
 void autorun_setup_stop(void) { }
 
 /* SteamNX's own updater, scripted. The newer version is a made-up sample. */
-static struct self_update_view suv = {.checked = 1, .newer = 1, .latest = "v1.1.1", .published = "2026-12-20", .size = 9976005ull,
+static struct self_update_view suv = {.checked = 1, .newer = 1, .latest = "v1.2.1", .published = "2026-12-20", .size = 9976005ull,
                                       .digest = "9b2e4c1a7d0f3e6b8a5c2d1f0e9b7a3c6d4e8f1a2b5c7d0e3f6a9b2c5d8e1f4a",
                                       .nro = "sdmc:/switch/SteamNX/SteamNX.nro"};
 void self_update_start(const char *a) { (void)a; }
@@ -194,6 +203,7 @@ static const struct step script[] = {
     {AR_DONE, 0, 0}, W8, {SAVE, 0, "03-autorun-installed"},
     {PRESS, HidNpadButton_B, 0}, W8, {SAVE, 0, "04-sign-in"},
     {SET_QR, 0, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {SAVE, 0, "05-qr-code"},
+    {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "05-qr-installed-games"}, {PRESS, HidNpadButton_B, 0}, W8,
     {SET_LIBRARY, 0, 0}, W24, {PRESS, HidNpadButton_AnyRight, 0}, W24, {SAVE, 0, "06-home"},
     {PRESS, HidNpadButton_AnyDown, 0}, W24, {SAVE, 0, "07-home-news"},
     {PRESS, HidNpadButton_Y, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W24, {SAVE, 0, "08-whats-new"},

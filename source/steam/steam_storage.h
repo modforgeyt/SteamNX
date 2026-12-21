@@ -1,5 +1,6 @@
 #ifndef AUTORUN_STEAM_STORAGE_H
 #define AUTORUN_STEAM_STORAGE_H
+#include <stddef.h>
 #include <stdint.h>
 /* AppID is the stable identity; display names are only filesystem components. */
 int steam_storage_directory(const char *root,uint32_t app,char out[512]);
@@ -13,4 +14,8 @@ unsigned int steam_storage_uninstall(const char *root,uint32_t app,int (*tick)(v
  * AppID-scoped staging/plan/manifests, never drive_c or installed metadata.
  * Returns 3112 plus filesystem errno on failure; no Steam connection needed. */
 unsigned int steam_storage_discard(const char *root,uint32_t app,unsigned int *filesystem_error);
+struct steam_installed { uint32_t app_id; char name[192]; };
+/* Installed games found on the SD card, sorted by name; no Steam connection
+ * or sign-in needed. Returns how many were written to out. */
+size_t steam_storage_installed(const char *root,struct steam_installed *out,size_t max);
 #endif

@@ -1026,7 +1026,7 @@ static void feed_build(const uint32_t *apps, size_t n)
 #define POST_PITCH 160
 
 /* ---------- app ---------- */
-enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE };
+enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE };
 enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL };
 enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS };
 static const char *const act_label[] = {"Play", "Install", "Resume download", "Pause", "Resume", "Start over",
@@ -1048,7 +1048,11 @@ int main(int argc, char **argv)
     PadState pad;
     struct steam_provider *p;
     enum screen screen = S_SIGNIN, back = S_LIBRARY, ar_back = S_SIGNIN, up_back = S_HOME;
-    int up_sel = 0, up_told = 0, si_sel = 0, si_started = 0, si_error = 0;
+    int up_sel = 0, up_told = 0, si_sel = 0, si_started = 0, si_error = 0, off_sel = 0;
+    Uint32 inst_at = 0;
+    float off_scroll = 0, off_scroll_to = 0;
+    static struct steam_installed inst[256];
+    size_t inst_n = 0;
     enum confirm confirm = C_NONE;
     int remember = 1, saved = 0, quit = 0, ar_shown = 0, ar_told = 0, ar_sel = 0, ar_done_seen = 0, tab = -1, dlg_sel = 1, act_sel = 0, act_sig = -1, finger = 0;
     size_t sel[2] = {0, 0}, prop_sel = 0, exe_sel = 0, perf_sel = 0, i;
@@ -1184,7 +1188,7 @@ int main(int argc, char **argv)
                 named_app = 0;
             }
             if (tab < 0 && lv.state == STEAM_LIBRARY_READY) tab = tab_n[0] ? 0 : 1;
-        } else if (screen != S_CONFIRM && screen != S_AUTORUN && screen != S_UPDATE) {
+        } else if (screen != S_CONFIRM && screen != S_AUTORUN && screen != S_UPDATE && screen != S_OFFLINE) {
             screen = S_SIGNIN;
             saved = 0;
             lib_ok = 0;
@@ -1286,7 +1290,7 @@ int main(int argc, char **argv)
             /* Sign-in: the QR code shows by itself on the right, like a PC
              * sign-in page; everything on the left works with the D-pad and A,
              * or by touch. */
-            enum { SI_STAY, SI_CODE, SI_GUARD, SI_SAVED, SI_UPDATE, SI_AUTORUN, SI_EXIT, SI_COUNT };
+            enum { SI_STAY, SI_CODE, SI_GUARD, SI_SAVED, SI_GAMES, SI_UPDATE, SI_AUTORUN, SI_EXIT, SI_COUNT };
             static const char *const steps[] = {"Open the Steam app on your phone.", "Tap the shield (Steam Guard), then \"Scan a QR code\".",
                                                 "Point it at this code and approve."};
             int rows[SI_COUNT], nrows = 0, k, y, waiting = st.state == STEAM_CONFIRM_DEVICE || st.state == STEAM_NEED_GUARD;
@@ -1294,10 +1298,13 @@ int main(int argc, char **argv)
             /* A saved sign-in that this app didn't make (a passphrase one) is
              * never replaced without the player choosing New QR code. */
             if (st.state == STEAM_OFFLINE && !si_started && !vault.present) { steam_provider_login_qr(p); si_started = 1; }
+            /* Installed games, read from the SD card now and then. */
+            if (!inst_at || (Sint32)(now - inst_at) >= 10000) { inst_n = steam_storage_installed(ROOT, inst, sizeof(inst) / sizeof(inst[0])); inst_at = now | 1; }
             rows[nrows++] = SI_STAY;
             rows[nrows++] = SI_CODE;
             if (st.state == STEAM_NEED_GUARD) rows[nrows++] = SI_GUARD;
             if (st.state == STEAM_ERROR && vault.automatic) rows[nrows++] = SI_SAVED;
+            if (inst_n) rows[nrows++] = SI_GAMES;
             rows[nrows++] = SI_UPDATE;
             rows[nrows++] = SI_AUTORUN;
             rows[nrows++] = SI_EXIT;
@@ -1307,15 +1314,15 @@ int main(int argc, char **argv)
             ramp(0, 0, SW, 420, with_alpha(C_ACCENT, 26), 1, 1);
             ramp(0, SH - 300, SW, 300, (SDL_Color){120, 90, 240, 22}, 1, 0);
             top_bar("SteamNX", 0, "", &dl);
-            shadow(90, 92, 1100, 540, 28, 140);
-            rrect(90, 92, 1100, 540, 28, (SDL_Color){24, 27, 34, 240});
-            fill(680, 128, 1, 468, (SDL_Color){255, 255, 255, 24});
+            shadow(90, 88, 1100, 556, 28, 140);
+            rrect(90, 88, 1100, 556, 28, (SDL_Color){24, 27, 34, 240});
+            fill(680, 124, 1, 484, (SDL_Color){255, 255, 255, 24});
             steam_provider_challenge(p, challenge);
 
             /* left: title and the things to choose */
             text(f_title, 140, 120, C_TEXT, AL_LEFT, 0, "Sign in");
             text_wrap(f_small, 140, 178, C_DIM, 500, "Approve with the Steam app on your phone. No password is typed or stored on this Switch.");
-            for (k = 0, y = 244; k < nrows; ++k, y += 62) {
+            for (k = 0, y = 236; k < nrows; ++k, y += 58) {
                 const char *label = "", *t = NULL;
                 SDL_Color tc = C_DIM;
                 tag[0] = 0;
@@ -1324,6 +1331,7 @@ int main(int argc, char **argv)
                 case SI_CODE: label = st.state == STEAM_ERROR ? "Try again with a new QR code" : "New QR code"; break;
                 case SI_GUARD: label = "Type a Steam Guard code"; t = "Steam asks"; tc = C_WARN; break;
                 case SI_SAVED: label = "Retry saved sign-in"; break;
+                case SI_GAMES: label = "Play an installed game"; snprintf(tag, sizeof(tag), "%u", (unsigned)inst_n); t = tag; break;
                 case SI_UPDATE:
                     label = "Update SteamNX";
                     if (su.job == SELF_CHECKING) t = "Checking...";
@@ -1393,12 +1401,69 @@ int main(int argc, char **argv)
                     break;
                 }
                 case SI_SAVED: steam_provider_resume_session(p); break;
+                case SI_GAMES: screen = S_OFFLINE; off_sel = 0; off_scroll = off_scroll_to = 0; break;
                 case SI_UPDATE: up_back = S_SIGNIN; screen = S_UPDATE; up_sel = 0; break;
                 case SI_AUTORUN: ar_back = S_SIGNIN; screen = S_AUTORUN; ar_sel = 0; break;
                 default: quit = 1; break;
                 }
             }
             if (down & HidNpadButton_Minus) { ar_back = S_SIGNIN; screen = S_AUTORUN; ar_sel = 0; }
+            if (down & HidNpadButton_Plus) quit = 1;
+        } else if (screen == S_OFFLINE) {
+            /* Installed games without signing in: playing needs only the
+             * files on the SD card and Autorun. */
+            int k, first, rows_shown = 7;
+            if (!inst_at || (Sint32)(now - inst_at) >= 10000) { inst_n = steam_storage_installed(ROOT, inst, sizeof(inst) / sizeof(inst[0])); inst_at = now | 1; }
+            if (off_sel >= (int)inst_n) off_sel = inst_n ? (int)inst_n - 1 : 0;
+            fill(0, 0, SW, SH, C_BG);
+            ramp(0, 0, SW, 420, with_alpha(C_ACCENT, 26), 1, 1);
+            top_bar("Installed games", 0, "", &dl);
+            text_wrap(f_small, 140, 90, C_DIM, 1000, "Start a game without signing in. Downloads, updates and your full library need sign-in.");
+            if (off_sel < (int)off_scroll_to) off_scroll_to = (float)off_sel;
+            if (off_sel >= (int)off_scroll_to + rows_shown) off_scroll_to = (float)(off_sel - rows_shown + 1);
+            off_scroll += (off_scroll_to - off_scroll) * 0.35f;
+            if (fabsf(off_scroll_to - off_scroll) < 0.01f) off_scroll = off_scroll_to;
+            first = (int)off_scroll;
+            for (k = first; k < (int)inst_n && k < first + rows_shown + 1; ++k) {
+                int y = 140 + (int)((k - off_scroll) * 64.0f);
+                if (y < 130 || y > SH - 120) continue;
+                list_row(H_ROW + (k - first), 140, y, 1000, inst[k].name, k == off_sel, k == off_sel ? "Play" : "", C_DIM);
+            }
+            if (!inst_n) text(f_mid, SW / 2, 300, C_DIM, AL_CENTER, 0, "No installed games were found on the SD card.");
+            {
+                static const char *const h[] = {"B", "Back", "A", "Play"};
+                hint_bar(h, 2);
+            }
+            if (tap >= H_ROW && tap < H_ROW + rows_shown + 1 && first + (tap - H_ROW) < (int)inst_n) {
+                off_sel = first + (tap - H_ROW);
+                down |= HidNpadButton_A;
+            }
+            if ((down & HidNpadButton_AnyUp) && off_sel > 0) --off_sel;
+            if ((down & HidNpadButton_AnyDown) && off_sel + 1 < (int)inst_n) ++off_sel;
+            if (down & HidNpadButton_B) { screen = S_SIGNIN; inst_at = 0; }
+            else if ((down & HidNpadButton_A) && inst_n) {
+                char exe[512] = "", why[256] = "";
+                uint32_t app = inst[off_sel].app_id;
+                steam_install_executable(ROOT, app, exe);
+                if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
+                else if (!is_file(RUNTIME) || ar.recovery) { ar_back = S_OFFLINE; screen = S_AUTORUN; ar_sel = 0; }
+                else if (!exe[0]) snprintf(why, sizeof(why), "SteamNX doesn't know which program starts this game. Sign in and choose it in the game's Properties.");
+                else {
+                    memset(&game, 0, sizeof(game));
+                    game.app_id = app;
+                    snprintf(game.name, sizeof(game.name), "%s", inst[off_sel].name);
+                    if (app == QUAKE3_APP) {
+                        const char *base = strrchr(exe, '/');
+                        char cur[256];
+                        read_args(exe, cur);
+                        if (base && !strcasecmp(base + 1, "quake3.exe") && !cur[0]) write_args(exe, QUAKE3_ARGS);
+                    }
+                    snprintf(launch_exe, sizeof(launch_exe), "%s", exe);
+                    if (steam_api_use(exe) == STEAM_API_REQUIRED) { confirm = C_LAUNCH_STEAMAPI; back = S_OFFLINE; screen = S_CONFIRM; dlg_sel = 0; }
+                    else if (launch(exe, why, sizeof(why))) { recent_add(app); quit = 1; }
+                }
+                if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
+            }
             if (down & HidNpadButton_Plus) quit = 1;
         } else if (screen == S_LIBRARY) {
             int t = tab < 0 ? 0 : tab, x, k;

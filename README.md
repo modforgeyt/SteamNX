@@ -39,7 +39,9 @@ Update.
 1. The sign-in screen shows a QR code by itself. In the Steam phone app tap
    the shield (Steam Guard) > Scan a QR code, then approve. On the left, move
    with the D-pad (or tap) and press **A**: Stay signed in, New QR code,
-   Update SteamNX, Autorun and Exit. **X** switches Stay signed in. If you
+   Play an installed game, Update SteamNX, Autorun and Exit. **Play an
+   installed game** lists the games already on the SD card and starts one
+   without signing in (downloads and updates still need sign-in). **X** switches Stay signed in. If you
    have a saved sign-in that SteamNX can't open, no new code is made until
    you choose New QR code.
 2. **Home** shows **Recent games** (the games you started from this app,
