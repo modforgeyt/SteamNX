@@ -53,6 +53,7 @@ static inline void psmExit(void) {}
 static inline Result psmGetBatteryChargePercentage(u32 *p) { *p = 76; return 0; }
 static inline Result nifmInitialize(NifmServiceType t) { (void)t; return 0; }
 static inline void nifmExit(void) {}
+static inline Result nifmGetCurrentIpAddress(u32 *ip) { *ip = 0x0100007f; return 0; } /* 127.0.0.1 for the preview */
 static inline Result nifmGetInternetConnectionStatus(NifmInternetConnectionType *t, u32 *s, NifmInternetConnectionStatus *st)
 { *t = NifmInternetConnectionType_WiFi; *s = 3; *st = NifmInternetConnectionStatus_Connected; return 0; }
 void preview_present(SDL_Renderer *);

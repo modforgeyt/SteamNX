@@ -156,7 +156,7 @@ void autorun_setup_cancel(void) { }
 void autorun_setup_stop(void) { }
 
 /* SteamNX's own updater, scripted. The newer version is a made-up sample. */
-static struct self_update_view suv = {.checked = 1, .newer = 1, .latest = "v1.2.2", .published = "2026-12-20", .size = 9976005ull,
+static struct self_update_view suv = {.checked = 1, .newer = 1, .latest = "v1.2.3", .published = "2026-12-20", .size = 9976005ull,
                                       .digest = "9b2e4c1a7d0f3e6b8a5c2d1f0e9b7a3c6d4e8f1a2b5c7d0e3f6a9b2c5d8e1f4a",
                                       .nro = "sdmc:/switch/SteamNX/SteamNX.nro"};
 void self_update_start(const char *a) { (void)a; }
@@ -238,6 +238,9 @@ static const struct step script[] = {
     {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_AnyLeft, 0}, W8,
     {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "19-cloud-syncing"},
     {CLOUD_CHOOSE, 0, 0}, W24, {SAVE, 0, "20-cloud-choose"},
+    {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_Minus, 0}, W24,
+    {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8,
+    {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, W24, {SAVE, 0, "21-crash-logs"},
     {PRESS, HidNpadButton_B, 0}, W8,
     {QUIT, 0, 0},
 };

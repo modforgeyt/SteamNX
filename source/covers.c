@@ -335,7 +335,7 @@ static int fetch(const char *url, struct buf *b)
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 10L);
     curl_easy_setopt(c, CURLOPT_MAXFILESIZE, (long)MAX_BYTES);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "SteamNX/1.2.1");
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "SteamNX/" STEAMNX_VERSION);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, take);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, b);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);

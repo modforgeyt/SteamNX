@@ -32,6 +32,7 @@
 #include "autorun_setup.h"
 #include "pe_scan.h"
 #include "perf.h"
+#include "logshare.h"
 #include "covers.h"
 #include "news.h"
 #include "qrcodegen.h"
@@ -45,6 +46,7 @@
 #define ROOT "sdmc:/switch/wine"
 #define RUNTIME ROOT "/wine-nx-runtime.nro"
 #define DRIVE_C ROOT "/drive_c/"
+#define RUN_MARKER "sdmc:/switch/SteamNX/running.txt"
 #define QUAKE3_APP 2200u
 #define QUAKE3_ARGS "+set r_mode -1 +set r_customwidth 1280 +set r_customheight 720 +set r_fullscreen 1"
 
@@ -711,7 +713,7 @@ static void news_card(int id, const struct news_item *n, const char *game_name, 
 }
 
 /* The menu that slides in from the left, like a handheld's main menu. */
-enum menu_item { M_HOME, M_LIBRARY, M_NEWS, M_AUTORUN, M_UPDATE, M_LOGOUT, M_EXIT, M_COUNT };
+enum menu_item { M_HOME, M_LIBRARY, M_NEWS, M_AUTORUN, M_UPDATE, M_LOGS, M_LOGOUT, M_EXIT, M_COUNT };
 static void menu_icon(int k, int x, int y, SDL_Color c)
 {
     switch (k) {
@@ -738,6 +740,11 @@ static void menu_icon(int k, int x, int y, SDL_Color c)
         { int i; for (i = 0; i < 7; ++i) fill(x + 7 + i, y + 12 + i, 14 - 2 * i, 1, c); }
         rrect(x + 3, y + 21, 22, 4, 2, c);
         break;
+    case M_LOGS: /* a page with a down arrow */
+        rrect(x + 3, y + 2, 21, 23, 3, c);
+        fill(x + 12, y + 6, 3, 9, (SDL_Color){30, 38, 48, 255});
+        { int i; for (i = 0; i < 5; ++i) fill(x + 9 + i, y + 13 + i, 9 - 2 * i, 1, (SDL_Color){30, 38, 48, 255}); }
+        break;
     case M_LOGOUT: /* a person */
         rrect(x + 9, y + 2, 10, 10, 5, c);
         rrect(x + 4, y + 14, 20, 11, 5, c);
@@ -752,7 +759,7 @@ static void menu_icon(int k, int x, int y, SDL_Color c)
 
 static void menu_draw(float open, int sel)
 {
-    static const char *const label[] = {"Home", "Library", "What's new", "Autorun", "Update SteamNX", "Log out", "Exit"};
+    static const char *const label[] = {"Home", "Library", "What's new", "Autorun", "Update SteamNX", "Crash logs", "Log out", "Exit"};
     int w = 380, x = (int)(-w + w * open), k;
     hit(H_MENU_CLOSE, 0, 0, SW, SH); /* a tap beside the menu closes it */
     fill(0, 0, SW, SH, (SDL_Color){0, 0, 0, (Uint8)(150 * open)});
@@ -873,7 +880,7 @@ static void feed_build(const uint32_t *apps, size_t n)
 #define POST_PITCH 160
 
 /* ---------- app ---------- */
-enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE, S_CLOUD };
+enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE, S_CLOUD, S_LOGS };
 enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL };
 enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS };
 static const char *const act_label[] = {"Play", "Install", "Resume download", "Pause", "Resume", "Start over",
@@ -899,6 +906,11 @@ int main(int argc, char **argv)
     Uint32 inst_at = 0;
     /* Starting a game: its cloud saves first when signed in (S_CLOUD). */
     int want_play = 0, start_game = 0, ask_exit = 0, cl_sel = 0, cl_note = 0, cl_told = 0;
+    /* Crash logs: shown first after a run that didn't close normally, and
+     * before sign-in then, since the crash came after it. */
+    int crashed = 0, root_set = 0, lg_started = 0;
+    Uint32 lg_retry = 0;
+    enum screen lg_back = S_SIGNIN;
     uint32_t play_app = 0;
     enum screen play_back = S_GAME;
     float off_scroll = 0, off_scroll_to = 0;
@@ -934,6 +946,11 @@ int main(int argc, char **argv)
     mkdir("sdmc:/switch", 0777);
     mkdir("sdmc:/switch/SteamNX", 0777);
     steplog_start("sdmc:/switch/SteamNX"); /* log.txt: steps only, no sign-in details */
+    /* There while SteamNX runs; still there at the next start means it didn't
+     * close normally (a crash, or the Switch turned off). */
+    crashed = is_file(RUN_MARKER);
+    { FILE *mf = fopen(RUN_MARKER, "w"); if (mf) fclose(mf); }
+    if (crashed) steplog("main: the last run didn't close normally");
     steplog("SteamNX %s starting, applet type %d", STEAMNX_VERSION, (int)appletGetAppletType());
     if (R_FAILED(socketInitialize(&net))) { steplog("network: big buffers refused, using defaults"); socketInitializeDefault(); }
     plInitialize(PlServiceType_User);
@@ -962,7 +979,8 @@ int main(int argc, char **argv)
     self_update_start(argc > 0 ? argv[0] : NULL); /* looks on GitHub for a newer SteamNX */
     p = steam_provider_create();
     if (!p) { steplog("steam start failed"); return 1; }
-    steam_provider_set_root(p, ROOT); /* resumes a saved sign-in by itself */
+    if (crashed) screen = S_LOGS; /* sign-in waits until this screen is left */
+    else { steam_provider_set_root(p, ROOT); root_set = 1; } /* resumes a saved sign-in by itself */
     steplog("main loop starting");
 
     while (!quit && appletMainLoop()) {
@@ -1042,7 +1060,7 @@ int main(int argc, char **argv)
                 named_app = 0;
             }
             if (tab < 0 && lv.state == STEAM_LIBRARY_READY) tab = tab_n[0] ? 0 : 1;
-        } else if (screen != S_CONFIRM && screen != S_AUTORUN && screen != S_UPDATE && screen != S_OFFLINE) {
+        } else if (screen != S_CONFIRM && screen != S_AUTORUN && screen != S_UPDATE && screen != S_OFFLINE && screen != S_LOGS) {
             screen = S_SIGNIN;
             saved = 0;
             lib_ok = 0;
@@ -1050,7 +1068,7 @@ int main(int argc, char **argv)
         }
         /* Autorun: offered once at start when it isn't on the card; an update
          * is mentioned once. Nothing is downloaded until the user chooses. */
-        if (!ar_shown && !ar.present && screen != S_CONFIRM) { ar_back = screen; screen = S_AUTORUN; ar_sel = 0; }
+        if (!ar_shown && !ar.present && screen != S_CONFIRM && screen != S_LOGS) { ar_back = screen; screen = S_AUTORUN; ar_sel = 0; }
         ar_shown = 1;
         if (!ar_told && ar.checked && ar.update && (screen == S_LIBRARY || screen == S_HOME)) {
             snprintf(toast, sizeof(toast), "Autorun %s is out. Press X to update.", ar.latest);
@@ -1130,6 +1148,7 @@ int main(int argc, char **argv)
                         break;
                     case M_AUTORUN: ar_back = screen; screen = S_AUTORUN; ar_sel = 0; break;
                     case M_UPDATE: up_back = screen; screen = S_UPDATE; up_sel = 0; break;
+                    case M_LOGS: lg_back = screen; screen = S_LOGS; break;
                     case M_LOGOUT: confirm = C_LOGOUT; back = screen; screen = S_CONFIRM; dlg_sel = 0; break;
                     default:
                         if (dl.app_id && steam_download_active(dl.state)) { confirm = C_EXIT_DL; back = screen; screen = S_CONFIRM; dlg_sel = 0; }
@@ -1144,7 +1163,7 @@ int main(int argc, char **argv)
             /* Sign-in: the QR code shows by itself on the right, like a PC
              * sign-in page; everything on the left works with the D-pad and A,
              * or by touch. */
-            enum { SI_STAY, SI_CODE, SI_GUARD, SI_SAVED, SI_GAMES, SI_UPDATE, SI_AUTORUN, SI_EXIT, SI_COUNT };
+            enum { SI_STAY, SI_CODE, SI_GUARD, SI_SAVED, SI_GAMES, SI_UPDATE, SI_AUTORUN, SI_LOGS, SI_EXIT, SI_COUNT };
             static const char *const steps[] = {"Open the Steam app on your phone.", "Tap the shield (Steam Guard), then \"Scan a QR code\".",
                                                 "Point it at this code and approve."};
             int rows[SI_COUNT], nrows = 0, k, y, waiting = st.state == STEAM_CONFIRM_DEVICE || st.state == STEAM_NEED_GUARD;
@@ -1161,6 +1180,7 @@ int main(int argc, char **argv)
             if (inst_n) rows[nrows++] = SI_GAMES;
             rows[nrows++] = SI_UPDATE;
             rows[nrows++] = SI_AUTORUN;
+            if (nrows < 7) rows[nrows++] = SI_LOGS; /* room for it on the screen */
             rows[nrows++] = SI_EXIT;
             if (si_error != (st.state == STEAM_ERROR)) { si_error = st.state == STEAM_ERROR; if (si_error) si_sel = 1; }
             if (si_sel >= nrows) si_sel = nrows - 1;
@@ -1197,6 +1217,7 @@ int main(int argc, char **argv)
                     break;
                 case SI_AUTORUN: label = "Autorun"; t = ar.job != AUTORUN_IDLE ? "Working..." : ar.present ? (ar.update ? "Update ready" : "Installed") : "Not installed";
                     tc = ar.present && !ar.update ? C_DIM : C_WARN; break;
+                case SI_LOGS: label = "Crash logs"; break;
                 default: label = "Exit"; break;
                 }
                 list_row(H_ROW + k, 140, y, 500, label, k == si_sel, t, tc);
@@ -1258,6 +1279,7 @@ int main(int argc, char **argv)
                 case SI_GAMES: screen = S_OFFLINE; off_sel = 0; off_scroll = off_scroll_to = 0; break;
                 case SI_UPDATE: up_back = S_SIGNIN; screen = S_UPDATE; up_sel = 0; break;
                 case SI_AUTORUN: ar_back = S_SIGNIN; screen = S_AUTORUN; ar_sel = 0; break;
+                case SI_LOGS: lg_back = S_SIGNIN; screen = S_LOGS; break;
                 default: quit = 1; break;
                 }
             }
@@ -1729,6 +1751,62 @@ int main(int argc, char **argv)
             }
             if (down & HidNpadButton_Plus) ask_exit = 1;
             if (down & HidNpadButton_B) screen = article_back;
+        } else if (screen == S_LOGS) {
+            /* Crash logs: the logs go to a phone or computer on the same Wi-Fi,
+             * only while this screen is open. */
+            struct logshare_view lgv;
+            if ((!lg_started || (Sint32)(now - lg_retry) >= 0)) {
+                logshare_status(&lgv);
+                if (!lg_started || (!lgv.running && lgv.error == 1)) {
+                    u32 ip = 0;
+                    if (!sys.nifm || R_FAILED(nifmGetCurrentIpAddress(&ip))) ip = 0;
+                    logshare_start("sdmc:/switch/SteamNX", "sdmc:/atmosphere/crash_reports", ip);
+                    lg_started = 1;
+                }
+                lg_retry = now + 2000; /* look for Wi-Fi again in a moment */
+            }
+            logshare_status(&lgv);
+            fill(0, 0, SW, SH, C_BG);
+            ramp(0, 0, SW, 420, with_alpha(C_ACCENT, 26), 1, 1);
+            top_bar("", 0, "", &dl);
+            rrect(90, 88, 1100, 556, 28, (SDL_Color){24, 27, 34, 240});
+            if (crashed && !root_set) text(f_big, 140, 128, C_TEXT, AL_LEFT, 600, "SteamNX closed unexpectedly");
+            else text(f_title, 140, 120, C_TEXT, AL_LEFT, 600, "Crash logs");
+            {
+                int y = 182;
+                y += text_wrap(f_small, 140, y, C_DIM, 560, "%s",
+                               crashed && !root_set ? "The last time, SteamNX stopped without closing normally. You can send its logs to your phone or computer before signing in."
+                                       : "Send SteamNX's logs and the newest crash report to your phone or computer.") + 16;
+                if (lgv.running) {
+                    y += text_wrap(f_small, 140, y, C_TEXT, 560, "On a phone or computer on the same Wi-Fi, scan the code or open this address:") + 8;
+                    text(f_bold, 140, y, C_ACCENT, AL_LEFT, 560, "%s", lgv.url);
+                    y += 44;
+                    y += text_wrap(f_tiny, 140, y, C_FAINT, 560, "steamnx-logs.txt has SteamNX's last two logs%s in one file. Memory dumps and anything that looks like a sign-in token are left out. Only this address works, and only while this screen is open.",
+                                   lgv.has_crash_report ? " and the newest crash report" : "") + 10;
+                    if (lgv.served) text(f_small, 140, y, C_GOOD, AL_LEFT, 560, "Sent %u file%s", lgv.served, lgv.served == 1 ? "" : "s");
+                } else {
+                    const char *why = lgv.error == 1 ? "Connect the Switch to Wi-Fi to send the logs. SteamNX looks again every few seconds."
+                                    : lgv.error == 2 ? "Couldn't open a network port for the logs. Leave this screen and open it again."
+                                    : lgv.error == 3 ? "Not enough memory to copy the logs." : lg_started ? "Sending stopped after too many wrong addresses. Open this screen again for a new address." : "Getting the logs ready...";
+                    text_wrap(f_small, 140, y, C_WARN, 560, "%s", why);
+                }
+            }
+            if (lgv.running) draw_qr(lgv.url, 795, 160, 300);
+            else rrect(795, 160, 300, 300, 18, (SDL_Color){255, 255, 255, 18});
+            list_row(H_ROW, 140, 560, 500, crashed && !root_set ? "Continue to sign-in" : "Back", 1, "", C_DIM);
+            {
+                static const char *const h[] = {"B", "Back", "A", "OK"};
+                static const char *const h2[] = {"B", "Continue", "A", "OK"};
+                hint_bar(crashed && !root_set ? h2 : h, 2);
+            }
+            if (tap == H_ROW) down |= HidNpadButton_A;
+            if (down & HidNpadButton_Plus) ask_exit = 1;
+            else if (down & (HidNpadButton_A | HidNpadButton_B)) {
+                logshare_stop(); /* nothing is shared once this screen is left */
+                lg_started = 0;
+                if (!root_set) { steam_provider_set_root(p, ROOT); root_set = 1; screen = S_SIGNIN; }
+                else screen = lg_back;
+            }
         } else if (screen == S_CLOUD) {
             /* Cloud saves before a game starts. Everything here works with the
              * D-pad and A, B to go back, or by touch. */
@@ -2519,6 +2597,7 @@ int main(int argc, char **argv)
             }
         }
 
+        if (screen != S_LOGS && lg_started) { logshare_stop(); lg_started = 0; }
         /* Play: the game's cloud saves first when signed in, then Autorun. */
         if (want_play) {
             struct steam_cloud_view cv;
@@ -2594,6 +2673,7 @@ int main(int argc, char **argv)
     }
 
     steplog("main: closing");
+    logshare_stop();
     self_update_stop(); /* a download is cancelled; a swap of the files finishes first */
     autorun_setup_stop(); /* a download is cancelled; an install is never left half done */
     /* Stops the Steam thread; a running download keeps what it verified. */
@@ -2613,5 +2693,6 @@ int main(int argc, char **argv)
     if (sys.psm) psmExit();
     plExit();
     socketExit();
+    remove(RUN_MARKER); /* closed normally */
     return 0;
 }

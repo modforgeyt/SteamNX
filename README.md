@@ -175,10 +175,23 @@ Releases are at github.com/modforgeyt/SteamNX/releases. Each release has
 
 SteamNX writes what it is doing, one line per step, to
 `sdmc:/switch/SteamNX/log.txt` (the run before is in `log-previous.txt`).
-After a crash, send that file together with the newest file in
-`sdmc:/atmosphere/crash_reports/` (or `sdmc:/atmosphere/fatal_errors/`).
 The log holds only step names and numbers: no password, sign-in token,
 account name or QR code.
+
+After SteamNX closes without exiting normally (a crash, or the Switch
+turning off), the next start opens **SteamNX closed unexpectedly** before
+signing in. **Crash logs** is also on the sign-in screen and in the side menu.
+
+- On a phone or computer on the same Wi-Fi, scan the code or open the address
+  it shows, and download `steamnx-logs.txt`: the last two logs and the newest
+  file from `sdmc:/atmosphere/crash_reports/` in one file. They are also there
+  one by one.
+- Memory dumps from the crash report and anything that looks like a sign-in
+  token are left out. Nothing is uploaded anywhere.
+- The address has a random part made each time the screen opens, so only
+  someone who sees the screen can use it. It works only while the screen is
+  open, answers only for those few files, and stops after 64 wrong addresses.
+- **Continue to sign-in** (or B) closes it, then signs in as usual.
 
 ## First test: Quake III Arena (AppID 2200)
 
@@ -247,8 +260,9 @@ close straight away, and did sound and the controller work.
 - Autorun: `sdmc:/switch/wine/` (`wine-nx-runtime.nro` and its files). Its
   install record is `sdmc:/switch/wine/updates/installed-release`.
 - SteamNX itself: `sdmc:/switch/SteamNX/SteamNX.nro`, the previous version
-  as `SteamNX.nro.bak` after an update, and the step log `log.txt` /
-  `log-previous.txt`.
+  as `SteamNX.nro.bak` after an update, the step log `log.txt` /
+  `log-previous.txt`, and `running.txt` while it runs (left there means it
+  didn't close normally).
 - Cloud saves: each game's sync record `sdmc:/switch/wine/steam/cloud/<game
   number>.state` (file names and SHA-1s), `<game number>.played` until its
   saves go up, and the copies in `sdmc:/switch/wine/steam/cloud-backups/`.
@@ -258,6 +272,14 @@ close straight away, and did sound and the controller work.
 ## Security
 
 - No password is typed or stored. Sign-in is by QR with the Steam app.
+- The Crash logs screen is the only time SteamNX listens on the network: a
+  small web server on the Switch's Wi-Fi address (port 8080 to 8089), only
+  while that screen is open. It answers only GET for a few fixed file names
+  under a random 16-character path, one connection at a time, with 5-second
+  time limits and a 2 KB request limit, and stops after 64 wrong addresses.
+  It's plain HTTP inside your home network, so anyone on the same Wi-Fi who
+  sees the address could fetch the same files; they hold no password or
+  sign-in token.
 - The saved sign-in (a Steam refresh token) is encrypted with AES-GCM using a
   key derived from this console's own hardware key. Copying the SD card to
   another device can't unlock it, but other homebrew running on this Switch
