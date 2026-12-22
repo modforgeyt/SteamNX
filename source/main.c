@@ -411,7 +411,7 @@ static int library_sync(struct steam_provider *p, const struct steam_library_vie
             tab_list[1] = b;
             lib_cap = cap;
         }
-        n = steam_provider_library_page(p, NULL, off, lib + lib_n, 128, &total);
+        n = steam_provider_library_page(p, "", off, lib + lib_n, 128, &total);
         lib_n += n;
         off += n;
         if (!n || off >= total) break;

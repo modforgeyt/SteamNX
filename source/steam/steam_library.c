@@ -185,9 +185,10 @@ static unsigned char lower(unsigned char c) {
 int steam_library_matches(const struct steam_game *g, const char *search) {
   const char *p;
   char id[16];
-  size_t i, n = strlen(search);
-  if (!n)
+  size_t i, n;
+  if (!search || !search[0]) /* no search text: every game matches */
     return 1;
+  n = strlen(search);
   snprintf(id, sizeof(id), "%u", g->app_id);
   if (strstr(id, search))
     return 1;

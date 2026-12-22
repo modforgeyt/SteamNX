@@ -15,6 +15,7 @@
 #include <SDL.h>
 #include <stdlib.h>
 #include <string.h>
+#define LICENSE_SCAN_TAG "steamnx-scan-2\n"
 
 struct steam_provider {
     SDL_Thread *thread; SDL_mutex *mutex; SDL_atomic_t cancel;
@@ -400,7 +401,7 @@ authenticated:
                 else {
                     /* Left on the card only if SteamNX stops during the scan, so
                      * the next start skips it once instead of stopping again. */
-                    if(marker[0]&&(mf=fopen(marker,"w")))fclose(mf);
+                    if(marker[0]&&(mf=fopen(marker,"w"))){fputs(LICENSE_SCAN_TAG,mf);fclose(mf);}
                     steplog("steam: waiting for license list");
                     if(!steam_cm_licenses(cm,5000,&licenses,&licenses_size))lr.error=steam_cm_error(cm)?2000+steam_cm_error(cm):3405;
                     else {steplog("steam: license list %u bytes",(unsigned)licenses_size);lr=steam_licenses_extend(&lb,licenses,licenses_size,&copy,cache,license_tick,p);}
@@ -679,7 +680,12 @@ int steam_provider_set_root(struct steam_provider *p,const char *root)
     if(p->root[0]&&strcmp(p->root,root)){SDL_UnlockMutex(p->mutex);return 0;}
     int start=!p->root[0];
     if(start){char marker[300];
-        if((size_t)snprintf(marker,sizeof(marker),"%s/steam/license-scan.running",root)<sizeof(marker)&&!remove(marker))p->skip_license_scan=1;
+        /* Only a marker written by 1.2.3 or later skips the scan: older ones
+         * were left by the library search crash, not by the scan. */
+        if((size_t)snprintf(marker,sizeof(marker),"%s/steam/license-scan.running",root)<sizeof(marker)){
+            char tag[32]="";FILE *mf=fopen(marker,"r");
+            if(mf){if(!fgets(tag,sizeof(tag),mf))tag[0]=0;fclose(mf);}
+            if(!remove(marker)&&!strcmp(tag,LICENSE_SCAN_TAG))p->skip_license_scan=1;}
         strcpy(p->root,root);p->language_inherited=steam_settings_load(root,p->language)!=1;p->concurrency=steam_settings_concurrency(root);p->vault.present=steam_session_present(root);p->vault.automatic=steam_session_automatic(root);}
     SDL_UnlockMutex(p->mutex);
     if(start&&p->vault.automatic)steam_provider_resume_session(p);

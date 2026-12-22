@@ -88,18 +88,20 @@ int steam_provider_resume_session(struct steam_provider *p) { (void)p; return 1;
 int steam_provider_refresh_library(struct steam_provider *p) { (void)p; return 1; }
 void steam_provider_library_status(struct steam_provider *p, struct steam_library_view *o)
 { (void)p; memset(o, 0, sizeof(*o)); o->state = STEAM_LIBRARY_READY; o->count = GAMES; o->generation = 1u + (unsigned)installed_q3; }
+/* Goes through the real steam_library_page and steam_library_matches, so the
+ * preview calls them with the same arguments as on the Switch. */
 static size_t page(const char *s, size_t off, struct steam_game *out, size_t cap, size_t *total, int only)
 {
-    size_t i, n = 0, t = 0;
+    static struct steam_game copy[GAMES];
+    struct steam_library l = {copy, 0, 0};
+    size_t i;
     for (i = 0; i < GAMES; ++i) {
         struct steam_game g = games[i];
         if (g.app_id == 2200) g.installed = installed_q3;
-        if ((s && !strcasestr(g.name, s)) || (only && g.installed != 1)) continue;
-        if (t >= off && n < cap) out[n++] = g;
-        ++t;
+        if (only && g.installed != 1) continue;
+        copy[l.count++] = g;
     }
-    *total = t;
-    return n;
+    return steam_library_page(&l, s, off, out, cap, total);
 }
 size_t steam_provider_library_page(struct steam_provider *p, const char *s, size_t off, struct steam_game *o, size_t c, size_t *t)
 { (void)p; return page(s, off, o, c, t, 0); }
