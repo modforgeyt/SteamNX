@@ -27,9 +27,12 @@ int perf_set_preset(const char *exe, int preset, char *why, size_t whylen);
 int perf_set_d3d(const char *exe, int d3d);
 int perf_set_cap30(const char *exe, int on);
 int perf_set_fsr(const char *exe, int on);
-/* Before a game's first start from SteamNX: the Fast preset, unless a
- * preset was already picked or the game has settings of its own. 1 when applied. */
-int perf_auto(const char *exe);
+/* Before a game's first start from SteamNX, unless a preset was already
+ * picked or the game has settings of its own: the Fast preset (1), or for a
+ * big game Low memory with FSR upscaling, 30 frames a second and, for Unity
+ * and Source games with no launch options yet, a 960x540 picture (2).
+ * 0 when nothing was changed. */
+int perf_auto(const char *exe, int big);
 
 /* For tests: key=value editing with Autorun's rules (keys in any case,
  * spaces around '=' allowed, every other line kept). */

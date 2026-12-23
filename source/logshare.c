@@ -31,8 +31,8 @@
 #define PORT_LAST 8089
 #define BAD_MAX 64 /* wrong addresses before sharing stops by itself */
 
-enum { F_ALL = 1, F_LOG, F_PREVIOUS, F_CRASH, F_COUNT };
-static const char *const names[F_COUNT] = {"", "steamnx-logs.txt", "log.txt", "log-previous.txt", "crash-report.txt"};
+enum { F_ALL = 1, F_LOG, F_PREVIOUS, F_CRASH, F_AUTORUN, F_COUNT };
+static const char *const names[F_COUNT] = {"", "steamnx-logs.txt", "log.txt", "log-previous.txt", "crash-report.txt", "autorun-log.txt"};
 
 static struct {
     SDL_Thread *thread;
@@ -109,16 +109,29 @@ size_t logshare_clean(char *text, size_t n)
     return w;
 }
 
-static char *load(const char *path, size_t *size)
+/* The first megabyte, or with tail the last one, starting at a whole line. */
+static char *load_part(const char *path, size_t *size, int tail)
 {
     FILE *f = fopen(path, "rb");
     char *buf;
-    size_t n;
+    size_t n, skip = 0;
+    long end;
     *size = 0;
     if (!f) return NULL;
+    if (tail && !fseek(f, 0, SEEK_END) && (end = ftell(f)) > (long)FILE_MAX) {
+        if (fseek(f, end - (long)FILE_MAX, SEEK_SET)) { fclose(f); return NULL; }
+        skip = 1;
+    } else rewind(f);
     if (!(buf = malloc(FILE_MAX + 1))) { fclose(f); return NULL; }
     n = fread(buf, 1, FILE_MAX, f);
     fclose(f);
+    if (skip) { /* drop the cut first line */
+        size_t k = 0;
+        while (k < n && buf[k] != '\n') ++k;
+        if (k < n) ++k;
+        memmove(buf, buf + k, n - k);
+        n -= k;
+    }
     for (size_t i = 0; i < n; ++i)
         if (!buf[i]) buf[i] = ' '; /* text only */
     n = logshare_clean(buf, n);
@@ -126,8 +139,9 @@ static char *load(const char *path, size_t *size)
     *size = n;
     return buf;
 }
+static char *load(const char *path, size_t *size) { return load_part(path, size, 0); }
 
-/* The newest .log in Atmosphère's crash_reports. */
+/* The newest .log in a folder: Atmosphère's crash_reports, or Autorun's logs. */
 static int newest_report(const char *dir, char *out, size_t cap)
 {
     DIR *d = opendir(dir);
@@ -149,17 +163,20 @@ static int newest_report(const char *dir, char *out, size_t cap)
     return found;
 }
 
-static int snapshot(const char *folder, const char *crash_dir)
+static int snapshot(const char *folder, const char *crash_dir, const char *autorun_dir)
 {
-    char p[600], report[600] = "";
+    char p[600], report[600] = "", game_log[600] = "";
     size_t i, total = 0;
-    static const char *const title[F_COUNT] = {"", "", "SteamNX log, this run (log.txt)", "SteamNX log, the run before (log-previous.txt)", "Newest Atmosphere crash report"};
+    static const char *const title[F_COUNT] = {"", "", "SteamNX log, this run (log.txt)", "SteamNX log, the run before (log-previous.txt)",
+                                               "Newest Atmosphere crash report", "Newest Autorun log, the game's last run (end of it)"};
     snprintf(p, sizeof(p), "%s/log.txt", folder);
     S.file[F_LOG] = load(p, &S.size[F_LOG]);
     snprintf(p, sizeof(p), "%s/log-previous.txt", folder);
     S.file[F_PREVIOUS] = load(p, &S.size[F_PREVIOUS]);
     if (crash_dir && newest_report(crash_dir, report, sizeof(report))) S.file[F_CRASH] = load(report, &S.size[F_CRASH]);
     S.view.has_crash_report = S.file[F_CRASH] != NULL;
+    /* the newest log in Autorun's logs folder: how the game's last start went */
+    if (autorun_dir && newest_report(autorun_dir, game_log, sizeof(game_log))) S.file[F_AUTORUN] = load_part(game_log, &S.size[F_AUTORUN], 1);
     for (i = F_LOG; i < F_COUNT; ++i) total += S.size[i] + 200;
     if (!(S.file[F_ALL] = malloc(total + 200))) return 0;
     S.size[F_ALL] = (size_t)snprintf(S.file[F_ALL], 200, "SteamNX %s logs\n", STEAMNX_VERSION);
@@ -306,7 +323,7 @@ static void make_secret(void)
     memset(r, 0, sizeof(r));
 }
 
-int logshare_start(const char *folder, const char *crash_dir, uint32_t ip)
+int logshare_start(const char *folder, const char *crash_dir, const char *autorun_dir, uint32_t ip)
 {
     struct sockaddr_in a;
     int port, one = 1;
@@ -314,7 +331,7 @@ int logshare_start(const char *folder, const char *crash_dir, uint32_t ip)
     if (!S.mu && !(S.mu = SDL_CreateMutex())) return 0;
     memset(&S.view, 0, sizeof(S.view));
     if (!ip) { S.view.error = 1; return 0; }
-    if (!snapshot(folder, crash_dir)) { logshare_stop(); S.view.error = 3; return 0; }
+    if (!snapshot(folder, crash_dir, autorun_dir)) { logshare_stop(); S.view.error = 3; return 0; }
     if ((S.listener = socket(AF_INET, SOCK_STREAM, 0)) < 0) { logshare_stop(); S.view.error = 2; return 0; }
     setsockopt(S.listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     for (port = PORT_FIRST; port <= PORT_LAST; ++port) {

@@ -12,9 +12,11 @@
 #include "steam_diagnostics.h"
 #include "steam_cloud.h"
 #include "steam_cloud_http.h"
+#include "steam_chat.h"
 #include <SDL.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #define LICENSE_SCAN_TAG "steamnx-scan-2\n"
 
 struct steam_provider {
@@ -37,6 +39,11 @@ struct steam_provider {
     struct steam_cm *active_cm;uint64_t active_id;uint32_t active_session;unsigned int heartbeat;Uint32 last_heartbeat;
     /* Steam Cloud: the game asked for and the choice for saves changed on both sides. */
     uint32_t cloud_app;int cloud_choice;struct steam_cloud_view cloud;
+    /* Friends and chat: filled by what Steam sends; the screen asks to go
+     * online, to send one message at a time and for one friend's history. */
+    struct steam_chat *chat;int chat_active,chat_online_sent;size_t chat_named;
+    uint64_t chat_to,chat_history;char chat_text[STEAM_CHAT_TEXT];
+    struct steam_chat_view chat_view;
 };
 /* Authentication rejection and protocol errors are never transport retries. */
 static int retry_transport(unsigned int error,unsigned int transport)
@@ -64,6 +71,76 @@ static int connection_tick(void *context)
     if(SDL_GetTicks()-p->last_heartbeat>=p->heartbeat*1000){
         if(!steam_cm_send(p->active_cm,703,p->active_id,p->active_session,NULL,0))return 0;
         p->last_heartbeat=SDL_GetTicks();
+    }
+    return 1;
+}
+/* Called by the CM while it reads: Steam's friends list, friends' status and
+ * incoming messages. No message text is logged. */
+static void chat_listen(void *context,uint32_t type,const unsigned char *body,size_t size)
+{
+    struct steam_provider *p=context;uint64_t from=0;int ok;
+    SDL_LockMutex(p->mutex);
+    if(!p->chat){SDL_UnlockMutex(p->mutex);return;}
+    if(type==767)ok=steam_chat_friends_list(p->chat,body,size);
+    else if(type==766)ok=steam_chat_persona(p->chat,body,size);
+    else {
+        ok=steam_chat_incoming(p->chat,body,size,&from);
+        if(ok&&from){p->chat_view.new_from=from;p->chat_view.new_count++;}
+    }
+    SDL_UnlockMutex(p->mutex);
+    if(!ok)steplog("steam: chat message type %u not read",(unsigned)type);
+}
+/* Chat jobs between other work: going online, names, one message, one history. */
+static int chat_work(struct steam_provider *p,struct steam_cm *cm,uint64_t me,uint32_t session,uint64_t *job)
+{
+    unsigned char body[1024];size_t n;int active,online,ask_names=0;uint64_t to,history;char text[STEAM_CHAT_TEXT];
+    struct steam_cm_message m;
+    SDL_LockMutex(p->mutex);
+    active=p->chat_active;online=p->chat_online_sent;to=p->chat_to;history=p->chat_history;
+    memcpy(text,p->chat_text,sizeof(text));
+    if(active&&p->chat&&p->chat->n!=p->chat_named){ask_names=1;p->chat_named=p->chat->n;}
+    SDL_UnlockMutex(p->mutex);
+    if(!active)return 1;
+    if(!online){
+        /* "Online" for friends, as the Steam app shows it */
+        n=steam_chat_body_status(body,sizeof(body),1);
+        if(!n||!steam_cm_send(cm,716,me,session,body,n))return 0;
+        SDL_LockMutex(p->mutex);p->chat_online_sent=1;p->chat_view.online=1;SDL_UnlockMutex(p->mutex);
+        steplog("steam: chat online");
+    }
+    if(ask_names){
+        static unsigned char names[16+9*STEAM_CHAT_FRIENDS];
+        SDL_LockMutex(p->mutex);n=p->chat?steam_chat_body_friend_data(names,sizeof(names),p->chat):0;SDL_UnlockMutex(p->mutex);
+        if(n&&!steam_cm_send(cm,815,me,session,names,n))return 0;
+        steplog("steam: chat asked for %u friends' names",(unsigned)p->chat_named);
+    }
+    if(to){
+        unsigned int error=0;
+        n=steam_chat_body_send(body,sizeof(body),to,text);
+        if(!n)error=3;
+        else if(!steam_cm_call(cm,STEAM_SERVICE_FRIEND_SEND,me,session,++*job,body,n,&m))error=2000+steam_cm_error(cm);
+        else if(m.result!=1)error=1000+m.result;
+        SDL_LockMutex(p->mutex);
+        if(!error&&p->chat)steam_chat_sent(p->chat,to,text,(uint32_t)time(NULL));
+        if(p->chat_to==to&&!strcmp(p->chat_text,text)){p->chat_to=0;steam_secret_clear(p->chat_text,sizeof(p->chat_text));}
+        p->chat_view.sending=0;p->chat_view.send_error=error;
+        SDL_UnlockMutex(p->mutex);
+        steam_secret_clear(text,sizeof(text));steam_secret_clear(body,sizeof(body));
+        steplog("steam: chat message sent, error %u",error);
+        if(error>2000)return 0; /* the connection is gone */
+    }
+    if(history){
+        unsigned int error=0;int ok=0;
+        n=steam_chat_body_recent(body,sizeof(body),me,history);
+        if(!n||!steam_cm_call(cm,STEAM_SERVICE_FRIEND_RECENT,me,session,++*job,body,n,&m))error=2000+steam_cm_error(cm);
+        else if(m.result!=1)error=1000+m.result;
+        SDL_LockMutex(p->mutex);
+        if(!error&&p->chat)ok=steam_chat_recent(p->chat,history,m.body,m.body_size);
+        if(p->chat_history==history)p->chat_history=0;
+        p->chat_view.history_loading=0;p->chat_view.history_error=error?error:ok?0:3;
+        SDL_UnlockMutex(p->mutex);
+        steplog("steam: chat history error %u",error?error:ok?0u:3u);
+        if(error>2000)return 0;
     }
     return 1;
 }
@@ -258,7 +335,11 @@ authenticated:
     state(p,STEAM_ONLINE,0,0,auth->steam_id);
     steam_secret_clear(auth->access_token,sizeof(auth->access_token));
     p->active_cm=cm;p->active_id=auth->steam_id;p->active_session=session;p->heartbeat=hb;p->last_heartbeat=SDL_GetTicks();
-    SDL_LockMutex(p->mutex);p->library_view.state=STEAM_LIBRARY_IDLE;SDL_UnlockMutex(p->mutex);
+    SDL_LockMutex(p->mutex);p->library_view.state=STEAM_LIBRARY_IDLE;
+    if(!p->chat)p->chat=malloc(sizeof(*p->chat));
+    if(p->chat){steam_chat_reset(p->chat,auth->steam_id);steam_cm_listen(cm,chat_listen,p);}
+    p->chat_online_sent=0;p->chat_named=0;p->chat_view.online=0;
+    SDL_UnlockMutex(p->mutex);
     steam_provider_refresh_library(p);
     last=SDL_GetTicks();
     Uint32 scan_due=0,cloud_due=0;int cloud_pass_done=0;
@@ -548,6 +629,7 @@ authenticated:
             }
             last=p->last_heartbeat;
         }
+        if(!chat_work(p,cm,auth->steam_id,session,&job))goto done;
         if(!steam_cm_tick(cm))goto done;
         if(SDL_GetTicks()-last>=hb*1000){
             if(!steam_cm_send(cm,703,auth->steam_id,session,NULL,0))goto done;
@@ -603,6 +685,12 @@ static void disconnect(struct steam_provider *p)
     steam_secret_clear(p->password,sizeof(p->password));steam_secret_clear(p->guard,sizeof(p->guard));
     steam_secret_clear(p->vault_pass,sizeof(p->vault_pass));p->save_session=0;p->restore=0;
     SDL_LockMutex(p->mutex);steam_library_clear(&p->library);memset(&p->library_view,0,sizeof(p->library_view));p->refresh_library=0;SDL_UnlockMutex(p->mutex);
+    /* friends and messages go with the sign-in */
+    SDL_LockMutex(p->mutex);
+    if(p->chat){steam_secret_clear(p->chat,sizeof(*p->chat));free(p->chat);p->chat=NULL;}
+    steam_secret_clear(p->chat_text,sizeof(p->chat_text));p->chat_to=p->chat_history=0;p->chat_active=p->chat_online_sent=0;p->chat_named=0;
+    memset(&p->chat_view,0,sizeof(p->chat_view));
+    SDL_UnlockMutex(p->mutex);
     SDL_LockMutex(p->mutex);
     p->install_app = p->auto_app = 0;
     p->fail_app = p->restart_app = 0;
@@ -976,4 +1064,51 @@ void steam_provider_cloud_forget(struct steam_provider *p)
     SDL_LockMutex(p->mutex);
     if(p->cloud.state!=STEAM_SYNC_WORKING){p->cloud.state=STEAM_SYNC_IDLE;p->cloud.app_id=0;}
     SDL_UnlockMutex(p->mutex);
+}
+
+/* ---------- friends and chat, for the screen ---------- */
+void steam_provider_chat_open(struct steam_provider *p)
+{SDL_LockMutex(p->mutex);if(p->view.state==STEAM_ONLINE)p->chat_active=1;SDL_UnlockMutex(p->mutex);}
+int steam_provider_chat_send(struct steam_provider *p,uint64_t to,const char *text)
+{
+    int ok=0;size_t n=strlen(text);
+    if(!to||!n||n>=STEAM_CHAT_TEXT)return 0;
+    SDL_LockMutex(p->mutex);
+    if(p->view.state==STEAM_ONLINE&&p->chat_active&&!p->chat_to&&p->chat&&steam_chat_find(p->chat,to)){
+        p->chat_to=to;memcpy(p->chat_text,text,n+1);p->chat_view.sending=1;p->chat_view.send_error=0;ok=1;
+    }
+    SDL_UnlockMutex(p->mutex);
+    return ok;
+}
+int steam_provider_chat_history(struct steam_provider *p,uint64_t id)
+{
+    int ok=0;
+    SDL_LockMutex(p->mutex);
+    if(p->view.state==STEAM_ONLINE&&p->chat_active&&!p->chat_history&&p->chat&&steam_chat_find(p->chat,id)){
+        p->chat_history=id;p->chat_view.history_loading=1;p->chat_view.history_error=0;ok=1;
+    }
+    SDL_UnlockMutex(p->mutex);
+    return ok;
+}
+void steam_provider_chat_read(struct steam_provider *p,uint64_t id)
+{
+    struct steam_chat_friend *f;
+    SDL_LockMutex(p->mutex);
+    if(p->chat&&(f=steam_chat_find(p->chat,id))&&f->unread){f->unread=0;p->chat->generation++;}
+    if(p->chat_view.new_from==id)p->chat_view.new_from=0;
+    SDL_UnlockMutex(p->mutex);
+}
+void steam_provider_chat_status(struct steam_provider *p,struct steam_chat_view *out)
+{
+    SDL_LockMutex(p->mutex);*out=p->chat_view;out->active=p->chat_active;
+    out->generation=p->chat?p->chat->generation:0;out->friends=p->chat?p->chat->n:0;
+    SDL_UnlockMutex(p->mutex);
+}
+int steam_provider_chat_copy(struct steam_provider *p,struct steam_chat *out)
+{
+    int ok=0;
+    SDL_LockMutex(p->mutex);
+    if(p->chat){memcpy(out,p->chat,sizeof(*out));ok=1;}
+    SDL_UnlockMutex(p->mutex);
+    return ok;
 }

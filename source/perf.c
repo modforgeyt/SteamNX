@@ -274,9 +274,48 @@ int perf_set_d3d(const char *exe, int d)
 int perf_set_cap30(const char *exe, int on) { return set_one(exe, "frame-limit", on ? "30" : NULL); }
 int perf_set_fsr(const char *exe, int on) { return set_one(exe, "upscaling", on ? "fsr" : NULL); }
 
-int perf_auto(const char *exe)
+/* Unity's and Source's own command-line options for the picture size, from
+ * their documentation; "" for other engines. */
+static const char *engine_args(const char *exe)
+{
+    char dir[640], p[700];
+    const char *slash = strrchr(exe, '/'), *dot;
+    struct stat st;
+    size_t n;
+    if (!slash || (size_t)(slash - exe) >= sizeof(dir)) return "";
+    n = (size_t)(slash - exe);
+    memcpy(dir, exe, n);
+    dir[n] = 0;
+    dot = strrchr(slash + 1, '.');
+    if (snprintf(p, sizeof(p), "%s/UnityPlayer.dll", dir) < (int)sizeof(p) && !stat(p, &st) && S_ISREG(st.st_mode))
+        return "-screen-width 960 -screen-height 540 -screen-fullscreen 1";
+    if (dot && snprintf(p, sizeof(p), "%s/%.*s_Data", dir, (int)(dot - slash - 1), slash + 1) < (int)sizeof(p) && !stat(p, &st) && S_ISDIR(st.st_mode))
+        return "-screen-width 960 -screen-height 540 -screen-fullscreen 1";
+    if (snprintf(p, sizeof(p), "%s/bin/engine.dll", dir) < (int)sizeof(p) && !stat(p, &st) && S_ISREG(st.st_mode))
+        return "-w 960 -h 540";
+    return "";
+}
+
+int perf_auto(const char *exe, int big)
 {
     struct perf_state s;
+    char path[640], text[KV_MAX], v[32], args[640];
+    const char *e;
+    struct stat st;
     if (!perf_read(exe, &s) || s.chosen || s.preset != PERF_DEFAULT) return 0;
-    return perf_set_preset(exe, PERF_FAST, NULL, 0);
+    if (!big) return perf_set_preset(exe, PERF_FAST, NULL, 0);
+    if (!perf_set_preset(exe, PERF_LOW_MEMORY, NULL, 0)) return 0;
+    /* FSR and 30 frames a second, unless the game's file says otherwise already */
+    if (side_path(exe, ".wine-nx.txt", path, sizeof(path)) && load(path, text, sizeof(text)) >= 0) {
+        if (!perf_kv_get(text, "upscaling", v, sizeof(v)) && !perf_kv_get(text, "upscale", v, sizeof(v))) perf_set_fsr(exe, 1);
+        if (!perf_kv_get(text, "frame-limit", v, sizeof(v))) perf_set_cap30(exe, 1);
+    }
+    /* a smaller picture, which FSR scales up, only when there are no launch options yet */
+    e = engine_args(exe);
+    if (e[0] && side_path(exe, ".args.txt", args, sizeof(args)) && lstat(args, &st) && errno == ENOENT) {
+        char line[128];
+        snprintf(line, sizeof(line), "%s\n", e);
+        store(args, line);
+    }
+    return 2;
 }

@@ -173,6 +173,48 @@ void self_update_stop(void) { }
 int news_start(void) { return 1; }
 void news_stop(void) { }
 void news_want(const uint32_t *apps, size_t n) { (void)apps; (void)n; }
+/* Friends and chat, made-up names and messages. */
+#include "steam_chat.h"
+static int chat_opened;
+static struct steam_chat_view chatv;
+static void chat_sample(struct steam_chat *c)
+{
+    static const char *const names[] = {"Rowan", "Mika", "Jules", "Sam", "Avery", "Kit"};
+    static const uint32_t states[] = {1, 1, 3, 0, 1, 0};
+    size_t i;
+    steam_chat_reset(c, 76561190000000001ull);
+    for (i = 0; i < 6; ++i) {
+        struct steam_chat_friend *f = c->f + c->n++;
+        f->id = 76561190000000100ull + i;
+        snprintf(f->name, sizeof(f->name), "%s", names[i]);
+        f->state = states[i];
+        f->named = 1;
+    }
+    snprintf(c->f[1].game, sizeof(c->f[1].game), "Celeste");
+    c->f[1].app = 504230;
+    c->f[0].unread = 2;
+    steam_chat_sent(c, c->f[0].id, "Did the new SteamNX build fix the crash?", 1797996000u);
+    {
+        struct steam_chat_conversation *v = steam_chat_conversation(c, c->f[0].id, 1);
+        (void)v;
+    }
+    steam_chat_sent(c, c->f[0].id, "Yes, sign-in works now and the covers load fast.", 1797996300u);
+    c->c[0].m[0].mine = 0;
+    c->c[0].history = 1;
+    c->generation = 7;
+}
+void steam_provider_chat_open(struct steam_provider *p) { (void)p; chat_opened = 1; chatv.active = chatv.online = 1; chatv.generation = 7; chatv.friends = 6; }
+int steam_provider_chat_send(struct steam_provider *p, uint64_t to, const char *t) { (void)p; (void)to; (void)t; return 1; }
+int steam_provider_chat_history(struct steam_provider *p, uint64_t id) { (void)p; (void)id; return 1; }
+void steam_provider_chat_read(struct steam_provider *p, uint64_t id) { (void)p; (void)id; }
+void steam_provider_chat_status(struct steam_provider *p, struct steam_chat_view *o) { (void)p; *o = chatv; }
+int steam_provider_chat_copy(struct steam_provider *p, struct steam_chat *o) { (void)p; if (!chat_opened) return 0; chat_sample(o); return 1; }
+/* Store details: none in the preview. */
+#include "reqs.h"
+void reqs_start(void) {}
+void reqs_stop(void) {}
+void reqs_want(uint32_t app) { (void)app; }
+void reqs_get(uint32_t app, struct reqs_view *o) { (void)app; memset(o, 0, sizeof(*o)); }
 unsigned news_generation(void) { return 1; }
 enum news_state news_get(uint32_t app, struct news_item *out, size_t max, size_t *n)
 {
@@ -223,7 +265,7 @@ static const struct step script[] = {
     {PRESS, HidNpadButton_Y, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W24, {SAVE, 0, "08-whats-new"},
     {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "09-news-post"},
     {PRESS, HidNpadButton_Minus, 0}, W24, {SAVE, 0, "10-menu"},
-    {PRESS, HidNpadButton_AnyUp, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {PRESS, HidNpadButton_AnyRight, 0}, W24, {SAVE, 0, "11-library"},
+    {PRESS, HidNpadButton_AnyUp, 0}, W8, {PRESS, HidNpadButton_AnyUp, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {PRESS, HidNpadButton_AnyRight, 0}, W24, {SAVE, 0, "11-library"},
     {PRESS, HidNpadButton_R, 0}, W8, {PRESS, HidNpadButton_AnyRight, 0}, W8, {PRESS, HidNpadButton_AnyRight, 0}, W8,
     {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "12-game-downloading"},
     {SET_INSTALLED, 0, 0}, W24, {SAVE, 0, "13-game-installed"},
@@ -236,14 +278,21 @@ static const struct step script[] = {
     {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "17-verify-update"},
     {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_Minus, 0}, W24,
     {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8,
-    {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "18-update"},
+    {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "18-update"},
     {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_AnyLeft, 0}, W8,
-    {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "19-cloud-syncing"},
+    {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "19-loading-cloud-saves"},
     {CLOUD_CHOOSE, 0, 0}, W24, {SAVE, 0, "20-cloud-choose"},
     {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_Minus, 0}, W24,
     {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8,
-    {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, W24, {SAVE, 0, "21-crash-logs"},
+    {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, W24, {SAVE, 0, "21-crash-logs"},
     {PRESS, HidNpadButton_B, 0}, W8,
+    {PRESS, HidNpadButton_Minus, 0}, W24, {PRESS, HidNpadButton_AnyUp, 0}, W8, {PRESS, HidNpadButton_AnyUp, 0}, W8,
+    {PRESS, HidNpadButton_AnyUp, 0}, W8, {PRESS, HidNpadButton_AnyUp, 0}, W8, {PRESS, HidNpadButton_AnyUp, 0}, W8,
+    {PRESS, HidNpadButton_AnyUp, 0}, W8, {PRESS, HidNpadButton_AnyUp, 0}, W8, {PRESS, HidNpadButton_AnyUp, 0}, W8,
+    {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "23-friends"},
+    {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8,
+    {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "24-chat"},
+    {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_B, 0}, W8,
     {QUIT, 0, 0},
 };
 static size_t pc;

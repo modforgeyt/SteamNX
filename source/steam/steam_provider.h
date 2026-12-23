@@ -58,6 +58,17 @@ struct steam_cloud_view { uint32_t app_id; enum steam_sync_state state;
  * 0 when not signed in or a download is running. */
 int steam_provider_cloud_sync(struct steam_provider *,uint32_t app,int choice);
 void steam_provider_cloud_status(struct steam_provider *,struct steam_cloud_view *);
+/* Friends and chat. Opening chat shows this account as Online to friends.
+ * One message is sent at a time, only when the player sends it. */
+struct steam_chat;
+struct steam_chat_view { int active,online,sending,history_loading;unsigned int send_error,history_error,generation,new_count;size_t friends;uint64_t new_from; };
+void steam_provider_chat_open(struct steam_provider *);
+int steam_provider_chat_send(struct steam_provider *,uint64_t to,const char *text);
+int steam_provider_chat_history(struct steam_provider *,uint64_t friend_id);
+void steam_provider_chat_read(struct steam_provider *,uint64_t friend_id);
+void steam_provider_chat_status(struct steam_provider *,struct steam_chat_view *);
+/* A copy of everything shown: call only when the status's generation changed. */
+int steam_provider_chat_copy(struct steam_provider *,struct steam_chat *);
 void steam_provider_cloud_forget(struct steam_provider *);
 struct steam_provider *steam_provider_create(void);
 void steam_provider_destroy(struct steam_provider *);

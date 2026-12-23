@@ -21,8 +21,9 @@ struct logshare_view {
     int error;             /* 1 no network address, 2 no free port, 3 out of memory */
 };
 /* folder: SteamNX's (log.txt, log-previous.txt). crash_dir: Atmosphère's
- * crash_reports. ip: the Switch's address, network byte order. */
-int logshare_start(const char *folder, const char *crash_dir, uint32_t ip);
+ * crash_reports. autorun_dir: Autorun's logs, whose newest file shows how the
+ * last game start went. ip: the Switch's address, network byte order. */
+int logshare_start(const char *folder, const char *crash_dir, const char *autorun_dir, uint32_t ip);
 void logshare_status(struct logshare_view *);
 void logshare_stop(void);
 

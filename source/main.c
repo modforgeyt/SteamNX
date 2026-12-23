@@ -34,6 +34,9 @@
 #include "perf.h"
 #include "logshare.h"
 #include "covers.h"
+#include "reqs.h"
+#include "steam_chat.h"
+#include "steam_wire.h"
 #include "news.h"
 #include "qrcodegen.h"
 #include "self_update.h"
@@ -63,7 +66,7 @@
 
 /* Touch targets */
 enum { H_TAB = 100, H_ACT = 200, H_DLG = 300, H_ROW = 400, H_SIGNIN = 500, H_TOGGLE = 501, H_BACK = 502, H_MENU = 503, H_MENU_CLOSE = 504, H_AR = 700,
-       H_MENU_ITEM = 800, H_SHELF = 850, H_CARD = 900, H_NEWS = 950, H_TILE = 1000 };
+       H_MENU_ITEM = 800, H_SHELF = 850, H_CARD = 900, H_NEWS = 950, H_TILE = 1000, H_CHAT_WRITE = 560, H_FRIEND = 600 };
 
 /* Colours of the Deck-style look */
 static const SDL_Color C_BG = {14, 20, 27, 255}, C_PANEL = {30, 38, 48, 235}, C_PLAY = {84, 186, 64, 255};
@@ -392,6 +395,29 @@ static int contains(const char *hay, const char *needle)
     return 0;
 }
 
+/* Every game's cover, installed games first, prepared in the background. */
+static unsigned prefetch_gen;
+static int prefetch_any;
+static void prefetch_library(unsigned generation)
+{
+    uint32_t *apps = lib_n ? malloc(lib_n * sizeof(*apps)) : NULL;
+    char (*icons)[41] = lib_n ? malloc(lib_n * sizeof(*icons)) : NULL;
+    size_t i, n = 0;
+    int pass;
+    prefetch_gen = generation;
+    prefetch_any = 1;
+    if (lib_n && (!apps || !icons)) { free(apps); free(icons); return; }
+    for (pass = 0; pass < 2; ++pass)
+        for (i = 0; i < lib_n; ++i)
+            if ((lib[i].installed == 1) == !pass) {
+                apps[n] = lib[i].app_id;
+                snprintf(icons[n++], sizeof(icons[0]), "%s", lib[i].icon_hash);
+            }
+    covers_prefetch(apps, (const char (*)[41])icons, n);
+    free(apps);
+    free(icons);
+}
+
 /* Copies the library when Steam's copy changes. Returns 1 if it did. */
 static int library_sync(struct steam_provider *p, const struct steam_library_view *lv, const char *search)
 {
@@ -527,6 +553,28 @@ static void backdrop(uint32_t app, int strength)
     ramp(0, SH - 320, SW, 320, (SDL_Color){14, 20, 27, 235}, 1, 0);
 }
 
+/* The loading screen after Play. frac follows real steps (cloud saves,
+ * file checks, closing SteamNX), never a timer. */
+static void launch_screen(const struct steam_game *g, uint32_t app, const char *step, double frac, const char *note)
+{
+    int pct;
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
+    pct = (int)(frac * 100 + 0.5);
+    backdrop(app, 230);
+    fill(0, 0, SW, SH, (SDL_Color){0, 0, 0, 90});
+    if (g) {
+        shadow(110, 120, 300, 450, 18, 160);
+        tile(g, 110, 120, 300, 450, 0, NULL);
+        text_wrap(f_title, 470, 170, C_TEXT, 700, "%s", g->name);
+    }
+    text(f_mid, 470, 400, C_TEXT, AL_LEFT, 600, "%s", step);
+    text(f_mid, 1170, 400, C_TEXT, AL_RIGHT, 0, "%d%%", pct);
+    rrect(470, 440, 700, 14, 7, (SDL_Color){255, 255, 255, 40});
+    if (pct) rrect(470, 440, 700 * pct / 100 < 14 ? 14 : 700 * pct / 100, 14, 7, C_ACCENT);
+    if (note && note[0]) text_wrap(f_small, 470, 478, C_DIM, 700, "%s", note);
+}
+
 /* The bar along the top: the menu button and the page's name on the left,
  * the time, Wi-Fi and battery on the right, like a handheld's own menus. */
 static void top_bar(const char *title, int menu, const char *dl_name, const struct steam_download_view *dl)
@@ -627,6 +675,21 @@ static void note(int x, int *y, SDL_Color dot, int wrap, const char *s)
 }
 
 
+/* What Steam's store page lists that stops a game here, before a big download. */
+static void reqs_notes(uint32_t app, int x, int *y, int wrap)
+{
+    struct reqs_view r;
+    char line[200];
+    reqs_get(app, &r);
+    if (r.state != REQS_READY) return;
+    if (r.ram_mb > 4096) {
+        snprintf(line, sizeof(line), "Steam lists %u GB of memory as this game's minimum. The Switch has 4 GB, so it probably won't run.", (r.ram_mb + 512) / 1024);
+        note(x, y, C_WARN, wrap, line);
+    }
+    if (r.anticheat) note(x, y, C_WARN, wrap, "Uses Valve Anti-Cheat, which needs the Steam client. Online play won't work here.");
+    if (r.other_account) note(x, y, C_DIM, wrap, "Needs an account with the game's maker, which may need its own launcher.");
+}
+
 static void toast_draw(const char *s)
 {
     int w = text_width(f_small, s) + 56;
@@ -713,7 +776,7 @@ static void news_card(int id, const struct news_item *n, const char *game_name, 
 }
 
 /* The menu that slides in from the left, like a handheld's main menu. */
-enum menu_item { M_HOME, M_LIBRARY, M_NEWS, M_AUTORUN, M_UPDATE, M_LOGS, M_LOGOUT, M_EXIT, M_COUNT };
+enum menu_item { M_HOME, M_LIBRARY, M_CHAT, M_NEWS, M_AUTORUN, M_UPDATE, M_LOGS, M_LOGOUT, M_EXIT, M_COUNT };
 static void menu_icon(int k, int x, int y, SDL_Color c)
 {
     switch (k) {
@@ -725,6 +788,10 @@ static void menu_icon(int k, int x, int y, SDL_Color c)
     case M_LIBRARY: /* a grid of games */
         rrect(x + 2, y + 2, 10, 10, 2, c); rrect(x + 15, y + 2, 10, 10, 2, c);
         rrect(x + 2, y + 15, 10, 10, 2, c); rrect(x + 15, y + 15, 10, 10, 2, c);
+        break;
+    case M_CHAT: /* two people */
+        rrect(x + 3, y + 4, 9, 9, 4, c); rrect(x + 1, y + 15, 13, 9, 4, c);
+        rrect(x + 15, y + 2, 10, 10, 5, c); rrect(x + 12, y + 14, 16, 11, 5, c);
         break;
     case M_NEWS: /* a page of text */
         rrect(x + 3, y + 2, 21, 23, 3, c);
@@ -759,7 +826,7 @@ static void menu_icon(int k, int x, int y, SDL_Color c)
 
 static void menu_draw(float open, int sel)
 {
-    static const char *const label[] = {"Home", "Library", "What's new", "Autorun", "Update SteamNX", "Crash logs", "Log out", "Exit"};
+    static const char *const label[] = {"Home", "Library", "Friends and chat", "What's new", "Autorun", "Update SteamNX", "Crash logs", "Log out", "Exit"};
     int w = 380, x = (int)(-w + w * open), k;
     hit(H_MENU_CLOSE, 0, 0, SW, SH); /* a tap beside the menu closes it */
     fill(0, 0, SW, SH, (SDL_Color){0, 0, 0, (Uint8)(150 * open)});
@@ -768,7 +835,7 @@ static void menu_draw(float open, int sel)
     text(f_big, x + 36, 34, C_TEXT, AL_LEFT, 0, "SteamNX");
     text(f_tiny, x + 36, 76, C_FAINT, AL_LEFT, 0, "Version " STEAMNX_VERSION " by Modforge, unofficial");
     for (k = 0; k < M_COUNT; ++k) {
-        int y = 126 + k * 64 + (k >= M_LOGOUT ? 24 : 0);
+        int y = 112 + k * 56 + (k >= M_LOGOUT ? 20 : 0);
         SDL_Color c = k == sel ? C_DARK : C_TEXT;
         if (k == M_LOGOUT) fill(x + 30, y - 16, w - 60, 1, (SDL_Color){255, 255, 255, 24});
         if (k == sel) rrect(x + 18, y, w - 36, 52, 12, C_WHITE);
@@ -880,7 +947,7 @@ static void feed_build(const uint32_t *apps, size_t n)
 #define POST_PITCH 160
 
 /* ---------- app ---------- */
-enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE, S_CLOUD, S_LOGS };
+enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE, S_CLOUD, S_LOGS, S_LAUNCH, S_CHAT };
 enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL };
 enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS };
 static const char *const act_label[] = {"Play", "Install", "Resume download", "Pause", "Resume", "Start over",
@@ -913,6 +980,19 @@ int main(int argc, char **argv)
     enum screen lg_back = S_SIGNIN;
     uint32_t play_app = 0;
     enum screen play_back = S_GAME;
+    /* The loading screen: cloud saves, then the file checks, then SteamNX closes. */
+    enum { L_SYNC, L_CHECK, L_CHECKING, L_CLOSE } l_phase = L_SYNC;
+    int launching = 0;
+    Uint32 l_t0 = 0;
+    char l_note[200] = "";
+    /* Friends and chat: a copy of what Steam sent, taken when it changes. */
+    static struct steam_chat chat;
+    unsigned chat_gen = ~0u, chat_seen = 0;
+    int chat_focus = 0, chat_sel = 0, chat_top = 0, chat_up = 0, chat_hgen = -1;
+    uint64_t chat_id = 0, chat_hist_asked = 0, chat_hid = 0;
+    enum screen chat_back = S_HOME;
+    size_t chat_order[STEAM_CHAT_FRIENDS], chat_n = 0;
+    int chat_h[STEAM_CHAT_KEEP] = {0};
     float off_scroll = 0, off_scroll_to = 0;
     static struct steam_installed inst[256];
     size_t inst_n = 0;
@@ -972,8 +1052,9 @@ int main(int argc, char **argv)
 
     mkdir("sdmc:/switch", 0777);
     mkdir(ROOT, 0777);
-    covers_start(ROOT); /* without it, games show as named cards */
+    covers_start(ROOT, full_memory()); /* without it, games show as named cards */
     news_start(); /* without it, news just shows as unavailable */
+    reqs_start(); /* the game page's memory and anti-cheat notes */
     recent_load();
     autorun_setup_start(ROOT); /* finishes or undoes a cut-off install, then looks for updates */
     self_update_start(argc > 0 ? argv[0] : NULL); /* looks on GitHub for a newer SteamNX */
@@ -991,8 +1072,8 @@ int main(int argc, char **argv)
         struct autorun_view ar;
         struct self_update_view su;
         SDL_Event ev;
-        uint32_t want[48];
-        char want_icon[48][41];
+        uint32_t want[96];
+        char want_icon[96][41];
         size_t nwant = 0;
         int tap = -1;
         u64 down, held;
@@ -1002,7 +1083,7 @@ int main(int argc, char **argv)
         covers_frame();
 #define WANT(g)                                                                       \
     do {                                                                              \
-        if (nwant < 48) {                                                             \
+        if (nwant < 96) {                                                             \
             want[nwant] = (g)->app_id;                                                \
             snprintf(want_icon[nwant++], sizeof(want_icon[0]), "%s", (g)->icon_hash); \
         }                                                                             \
@@ -1029,6 +1110,7 @@ int main(int argc, char **argv)
         }
         steam_provider_status(p, &st);
         steam_provider_download_status(p, &dl);
+        covers_background(!(dl.app_id && steam_download_active(dl.state))); /* a game download gets the network */
         steam_provider_session_status(p, &vault);
         steam_provider_library_status(p, &lv);
         sys_poll(now);
@@ -1050,6 +1132,7 @@ int main(int argc, char **argv)
             si_started = 0; /* after a log-out, the sign-in screen gets a fresh code */
             if (library_sync(p, &lv, search)) {
                 steplog_once("main: library copied, %u games", (unsigned)lib_n);
+                if (lib_n && (!prefetch_any || lv.generation != prefetch_gen)) prefetch_library(lv.generation);
                 int t;
                 for (t = 0; t < 2; ++t) {
                     size_t k;
@@ -1109,6 +1192,7 @@ int main(int argc, char **argv)
             if (!one)
                 for (k = 0; k < shelf_n && fn < 8; ++k) fa[fn++] = shelf[k]->app_id;
             news_want(st.state == STEAM_ONLINE ? wl : NULL, st.state == STEAM_ONLINE ? wn : 0);
+            reqs_want(screen == S_GAME || screen == S_LAUNCH || screen == S_CLOUD ? (screen == S_GAME ? game.app_id : play_app) : 0);
             for (k = 0; k < fn; ++k) key = (key ^ fa[k]) * 16777619u;
             key = (key ^ (uint32_t)fn) * 16777619u;
             if (!feed_valid || key != feed_key || news_generation() != feed_gen) {
@@ -1120,10 +1204,10 @@ int main(int argc, char **argv)
         }
         /* The side menu, opened with - or the button at the top left. While
          * it's open, the screen under it gets no input. */
-        if (screen != S_HOME && screen != S_LIBRARY && screen != S_NEWS && screen != S_ARTICLE && screen != S_GAME) menu_open = 0;
+        if (screen != S_HOME && screen != S_LIBRARY && screen != S_NEWS && screen != S_ARTICLE && screen != S_GAME && screen != S_CHAT) menu_open = 0;
         else if (!menu_open && ((down & HidNpadButton_Minus) || tap == H_MENU)) {
             menu_open = 1;
-            menu_sel = screen == S_LIBRARY ? M_LIBRARY : (screen == S_NEWS || screen == S_ARTICLE) ? M_NEWS : M_HOME;
+            menu_sel = screen == S_LIBRARY ? M_LIBRARY : screen == S_CHAT ? M_CHAT : (screen == S_NEWS || screen == S_ARTICLE) ? M_NEWS : M_HOME;
             down = 0;
             tap = -1;
         } else if (menu_open) {
@@ -1141,6 +1225,10 @@ int main(int argc, char **argv)
                     switch (menu_sel) {
                     case M_HOME: screen = S_HOME; break;
                     case M_LIBRARY: screen = S_LIBRARY; break;
+                    case M_CHAT:
+                        if (st.state == STEAM_ONLINE) { steam_provider_chat_open(p); chat_back = screen == S_CHAT ? S_HOME : screen; screen = S_CHAT; chat_focus = 0; }
+                        else { snprintf(toast, sizeof(toast), "Sign in to Steam to chat with friends."); toast_until = now + 4000; }
+                        break;
                     case M_NEWS:
                         news_back = screen == S_NEWS || screen == S_ARTICLE ? S_HOME : screen;
                         news_app = 0; news_sel = 0; news_scroll = news_scroll_to = 0;
@@ -1426,8 +1514,9 @@ int main(int argc, char **argv)
                     }
                     tile(g, tx, ty, TILE_W, TILE_H, 1, &dl);
                 }
-                /* a row ahead, so scrolling doesn't wait */
-                for (i = end; i < n && i < end + COLS; ++i) WANT(lib + list[i]);
+                /* two rows ahead and one behind, so scrolling doesn't wait */
+                for (i = end; i < n && i < end + 2 * COLS; ++i) WANT(lib + list[i]);
+                if (r0) for (i = (r0 - 1) * COLS; i < r0 * COLS; ++i) WANT(lib + list[i]);
                 if (sw) {
                     double pulse = 0.5 + 0.5 * sin(now / 230.0);
                     const struct steam_game *g = lib + list[s];
@@ -1760,7 +1849,7 @@ int main(int argc, char **argv)
                 if (!lg_started || (!lgv.running && lgv.error == 1)) {
                     u32 ip = 0;
                     if (!sys.nifm || R_FAILED(nifmGetCurrentIpAddress(&ip))) ip = 0;
-                    logshare_start("sdmc:/switch/SteamNX", "sdmc:/atmosphere/crash_reports", ip);
+                    logshare_start("sdmc:/switch/SteamNX", "sdmc:/atmosphere/crash_reports", ROOT "/logs", ip);
                     lg_started = 1;
                 }
                 lg_retry = now + 2000; /* look for Wi-Fi again in a moment */
@@ -1807,6 +1896,214 @@ int main(int argc, char **argv)
                 if (!root_set) { steam_provider_set_root(p, ROOT); root_set = 1; screen = S_SIGNIN; }
                 else screen = lg_back;
             }
+        } else if (screen == S_CHAT) {
+            /* Friends on the left, the chosen friend's messages on the right.
+             * D-pad and A, B to go back; names and messages are other people's
+             * text and are only shown, never opened or followed. */
+            struct steam_chat_view cv;
+            struct steam_chat_friend *cf = NULL;
+            struct steam_chat_conversation *conv;
+            int k, rows = 7, lx = 40, lw = 420, rx = 490, rw = 750, top = 100, row_h = 66;
+            char line[160];
+            steam_provider_chat_status(p, &cv);
+            if (cv.generation != chat_gen) {
+                size_t a, b;
+                if (!steam_provider_chat_copy(p, &chat)) memset(&chat, 0, sizeof(chat));
+                chat_gen = cv.generation;
+                chat_hgen = -1;
+                /* playing first, then online, then offline; by name inside each */
+                chat_n = chat.n;
+                for (a = 0; a < chat_n; ++a) chat_order[a] = a;
+                for (a = 1; a < chat_n; ++a)
+                    for (b = a; b > 0; --b) {
+                        const struct steam_chat_friend *x = chat.f + chat_order[b - 1], *y = chat.f + chat_order[b];
+                        int rx2 = x->app || x->game[0] ? 0 : x->state ? 1 : 2, ry2 = y->app || y->game[0] ? 0 : y->state ? 1 : 2;
+                        if (rx2 < ry2 || (rx2 == ry2 && strcasecmp(x->name, y->name) <= 0)) break;
+                        { size_t t = chat_order[b - 1]; chat_order[b - 1] = chat_order[b]; chat_order[b] = t; }
+                    }
+                /* keep the same friend chosen */
+                for (a = 0; a < chat_n; ++a) if (chat.f[chat_order[a]].id == chat_id) { chat_sel = (int)a; break; }
+            }
+            if (chat_sel >= (int)chat_n) chat_sel = chat_n ? (int)chat_n - 1 : 0;
+            if (chat_n) { cf = chat.f + chat_order[chat_sel]; chat_id = cf->id; } else chat_id = 0;
+            fill(0, 0, SW, SH, C_BG);
+            top_bar("Friends and chat", 1, dl_name, &dl);
+            /* the friends list */
+            rrect(lx, top, lw, rows * row_h + 16, 18, C_PANEL);
+            if (!chat_n) {
+                spinner(lx + 40, top + 44, 14);
+                text_wrap(f_small, lx + 70, top + 30, C_DIM, lw - 90, "%s", cv.online ? "Getting your friends list from Steam..." : "Going online...");
+            }
+            if (chat_sel < chat_top) chat_top = chat_sel;
+            if (chat_sel >= chat_top + rows) chat_top = chat_sel - rows + 1;
+            for (k = 0; k < rows && chat_top + k < (int)chat_n; ++k) {
+                const struct steam_chat_friend *f = chat.f + chat_order[chat_top + k];
+                int y = top + 8 + k * row_h, on = chat_top + k == chat_sel, playing = f->app || f->game[0];
+                SDL_Color dot = playing ? C_PLAY : f->state == 1 || f->state >= 5 ? C_ACCENT : f->state ? C_WARN : C_FAINT;
+                static const char *const states[] = {"Offline", "Online", "Busy", "Away", "Snooze", "Looking to trade", "Looking to play", "Invisible"};
+                if (on) rrect(lx + 8, y, lw - 16, row_h - 6, 12, chat_focus == 0 ? C_WHITE : with_alpha(C_WHITE, 40));
+                rrect(lx + 22, y + 24, 12, 12, 6, dot);
+                text(f_mid, lx + 46, y + 6, on && chat_focus == 0 ? C_DARK : C_TEXT, AL_LEFT, lw - 120, "%s", f->name[0] ? f->name : "Friend");
+                if (playing) snprintf(line, sizeof(line), "Playing %s", f->game[0] ? f->game : "a game");
+                else snprintf(line, sizeof(line), "%s", states[f->state < 8 ? f->state : 0]);
+                text(f_tiny, lx + 46, y + 38, on && chat_focus == 0 ? C_DARK : C_DIM, AL_LEFT, lw - 120, "%s", line);
+                if (f->unread) {
+                    snprintf(line, sizeof(line), "%u", f->unread > 99 ? 99 : f->unread);
+                    rrect(lx + lw - 58, y + 16, 34, 28, 14, C_ACCENT);
+                    text(f_small, lx + lw - 41, y + 30 - TTF_FontHeight(f_small) / 2, C_WHITE, AL_CENTER, 0, "%s", line);
+                }
+                hit(H_FRIEND + k, lx + 8, y, lw - 16, row_h - 6);
+            }
+            /* the conversation */
+            rrect(rx, top, rw, 544, 18, C_PANEL);
+            conv = cf ? steam_chat_conversation(&chat, cf->id, 0) : NULL;
+            if (!cf) {
+                text_wrap(f_small, rx + 30, top + 30, C_DIM, rw - 60, "Opening chat shows you as Online to your friends. Chat closes when a game starts, because SteamNX closes then.");
+            } else {
+                int bottom = top + 470, y, i, n = conv ? (int)conv->n : 0, wrap = rw - 120;
+                text(f_big, rx + 30, top + 18, C_TEXT, AL_LEFT, rw - 60, "%s", cf->name[0] ? cf->name : "Friend");
+                if (chat_focus == 1 && cf->unread) steam_provider_chat_read(p, cf->id);
+                if (chat_focus == 1 && chat_hist_asked != cf->id && !(conv && conv->history) && !cv.history_loading) {
+                    if (steam_provider_chat_history(p, cf->id)) chat_hist_asked = cf->id;
+                }
+                /* heights, measured again only when the messages change */
+                if (chat_hgen != (int)chat_gen || chat_hid != cf->id) {
+                    for (i = 0; i < n; ++i) chat_h[i] = text_wrap(f_small, rx, -4000, C_TEXT, wrap, "%s", steam_chat_at(conv, (unsigned)i)->text) + 34;
+                    chat_hgen = (int)chat_gen;
+                    chat_hid = cf->id;
+                }
+                if (chat_up > n - 1) chat_up = n > 0 ? n - 1 : 0;
+                {
+                    SDL_Rect old = clip_push(rx, top + 64, rw, bottom - top - 64);
+                    y = bottom;
+                    for (i = n - 1 - chat_up; i >= 0 && y > top + 64; --i) {
+                        const struct steam_chat_message *m = steam_chat_at(conv, (unsigned)i);
+                        char when[32];
+                        y -= chat_h[i];
+                        news_date((long long)m->time, when);
+                        text(f_tiny, m->mine ? rx + rw - 30 : rx + 30, y, m->mine ? C_ACCENT : C_DIM, m->mine ? AL_RIGHT : AL_LEFT, 0, "%s  %s",
+                             m->mine ? "You" : (cf->name[0] ? cf->name : "Friend"), when);
+                        text_wrap(f_small, m->mine ? rx + 90 : rx + 30, y + 22, C_TEXT, wrap, "%s", m->text);
+                    }
+                    clip_pop(old);
+                }
+                if (!n) text(f_small, rx + 30, top + 90, C_DIM, AL_LEFT, 0, "%s", cv.history_loading ? "Getting recent messages..." : "No messages yet.");
+                if (cv.history_error && chat_hist_asked == cf->id && !n) text(f_tiny, rx + 30, top + 124, C_FAINT, AL_LEFT, 0, "Couldn't get recent messages (error %u).", cv.history_error);
+                /* the write row */
+                rrect(rx + 20, top + 482, rw - 40, 48, 14, chat_focus == 1 ? C_WHITE : with_alpha(C_WHITE, 30));
+                text(f_mid, rx + 44, top + 506 - TTF_FontHeight(f_mid) / 2, chat_focus == 1 ? C_DARK : C_DIM, AL_LEFT, rw - 220, "%s",
+                     cv.sending ? "Sending..." : "Write a message");
+                if (cv.send_error && !cv.sending) text(f_tiny, rx + rw - 40, top + 506 - TTF_FontHeight(f_tiny) / 2, C_BAD, AL_RIGHT, 0, "Didn't send (error %u)", cv.send_error);
+                hit(H_CHAT_WRITE, rx + 20, top + 482, rw - 40, 48);
+            }
+            {
+                static const char *const h0[] = {"B", "Back", "A", "Open"};
+                static const char *const h1[] = {"B", "Friends", "A", "Write"};
+                hint_bar(chat_focus ? h1 : h0, 2);
+            }
+            /* input */
+            if (tap >= H_FRIEND && tap < H_FRIEND + rows) { chat_sel = chat_top + tap - H_FRIEND; chat_focus = 1; chat_up = 0; }
+            else if (tap == H_CHAT_WRITE && cf) { chat_focus = 1; down |= HidNpadButton_A; }
+            if (down & HidNpadButton_Plus) ask_exit = 1;
+            if (chat_focus == 0) {
+                if ((down & HidNpadButton_AnyUp) && chat_sel > 0) { --chat_sel; chat_up = 0; }
+                if ((down & HidNpadButton_AnyDown) && chat_sel + 1 < (int)chat_n) { ++chat_sel; chat_up = 0; }
+                if ((down & (HidNpadButton_A | HidNpadButton_AnyRight)) && cf) { chat_focus = 1; chat_up = 0; }
+                else if (down & HidNpadButton_B) screen = chat_back;
+            } else {
+                if (down & (HidNpadButton_B | HidNpadButton_AnyLeft)) chat_focus = 0;
+                if (down & HidNpadButton_AnyUp) ++chat_up;
+                if ((down & HidNpadButton_AnyDown) && chat_up > 0) --chat_up;
+                if ((down & HidNpadButton_A) && cf && !cv.sending) {
+                    char msg[STEAM_CHAT_TEXT] = "", title[96];
+                    snprintf(title, sizeof(title), "Message to %s", cf->name[0] ? cf->name : "your friend");
+                    /* sent only when the player types it and confirms the keyboard */
+                    if (keyboard(title, NULL, msg, sizeof(msg)) && msg[0]) {
+                        char clean[STEAM_CHAT_TEXT];
+                        if (steam_chat_clean(clean, sizeof(clean), (const unsigned char *)msg, strlen(msg)) && !steam_provider_chat_send(p, cf->id, clean)) {
+                            snprintf(toast, sizeof(toast), "The last message is still sending. Try again in a moment.");
+                            toast_until = now + 3000;
+                        }
+                        chat_up = 0;
+                        steam_secret_clear(clean, sizeof(clean));
+                    }
+                    steam_secret_clear(msg, sizeof(msg));
+                }
+            }
+        } else if (screen == S_LAUNCH) {
+            struct steam_cloud_view cv;
+            const struct steam_game *lg = find_game(play_app);
+            const char *step = "", *note = "";
+            double frac = 0;
+            char line[160];
+            if (!lg && game.app_id == play_app) lg = &game;
+            if (lg) WANT(lg);
+            steam_provider_cloud_status(p, &cv);
+            if (l_phase == L_SYNC) {
+                if (cv.app_id == play_app && cv.state == STEAM_SYNC_WORKING) {
+                    step = "Syncing cloud saves";
+                    if (cv.total) {
+                        unsigned d = cv.done < cv.total ? cv.done : cv.total;
+                        frac = 0.55 * d / cv.total;
+                        snprintf(line, sizeof(line), "%u of %u save files. B to cancel.", d, cv.total);
+                    } else snprintf(line, sizeof(line), "Checking which saves changed. B to cancel.");
+                    note = line;
+                    if (down & HidNpadButton_B) screen = play_back; /* the sync goes on by itself */
+                } else if (cv.app_id == play_app && cv.state == STEAM_SYNC_DONE) {
+                    steplog("launch: cloud saves done after %u ms", (unsigned)(now - l_t0));
+                    steam_provider_cloud_forget(p);
+                    l_phase = L_CHECK;
+                    frac = 0.55;
+                    step = "Cloud saves synced";
+                } else screen = S_CLOUD; /* a choice to make, or it couldn't sync */
+            }
+            if (l_phase == L_CHECK) {
+                /* drawn once before the checks, which take a moment on the SD card */
+                step = "Checking the game files";
+                frac = 0.6;
+                l_phase = L_CHECKING;
+            } else if (l_phase == L_CHECKING) {
+                char why[256] = "";
+                step = "Checking the game files";
+                frac = 0.62;
+                /* a game's first start from SteamNX: the Fast preset, or Low for a big
+                 * game (8 GB or more on the card, or Steam lists more memory than the
+                 * Switch has), unless it has settings already */
+                if (ar.job == AUTORUN_IDLE) {
+                    char gdir[512] = "";
+                    struct reqs_view rq;
+                    int big, got;
+                    reqs_get(play_app, &rq);
+                    steam_storage_directory(ROOT, play_app, gdir);
+                    big = installed_size(gdir) >= 8ull << 30 || rq.ram_mb > 4096;
+                    if ((got = perf_auto(launch_exe, big)))
+                        steplog("perf: %s preset set for app %u", got == 2 ? "Low (big game)" : "Fast", (unsigned)play_app);
+                    if (got == 2) snprintf(l_note, sizeof(l_note), "Big game: SteamNX set low settings to help it run. You can change them in Properties, Performance.");
+                }
+                if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
+                else if (launch(launch_exe, why, sizeof(why))) {
+                    steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
+                    recent_add(play_app);
+                    steplog("launch: checks done after %u ms, closing SteamNX", (unsigned)(now - l_t0));
+                    l_phase = L_CLOSE;
+                    launching = 1;
+                }
+                if (why[0]) {
+                    steplog("launch: stopped: %s", why);
+                    snprintf(toast, sizeof(toast), "%s", why);
+                    toast_until = now + 6000;
+                    screen = play_back;
+                }
+            }
+            if (l_phase == L_CLOSE) {
+                step = "Closing SteamNX";
+                frac = 0.66;
+                note = su.committing ? "Waiting for the SteamNX update to finish putting its files in place."
+                     : ar.committing ? "Waiting for Autorun to finish installing." : l_note;
+                quit = 1; /* waits by itself while an update is being put in place */
+            }
+            if (screen == S_LAUNCH) launch_screen(lg, play_app, step, frac, note);
+            if (down & HidNpadButton_Plus) ask_exit = 1;
         } else if (screen == S_CLOUD) {
             /* Cloud saves before a game starts. Everything here works with the
              * D-pad and A, B to go back, or by touch. */
@@ -2315,6 +2612,7 @@ int main(int argc, char **argv)
                     if (!exe[0]) note(px + 24, &ny, C_WARN, pw - 48, "No program to start was found. Pick one in Properties.");
                     else if (steamapi == STEAM_API_REQUIRED) note(px + 24, &ny, C_WARN, pw - 48, "This game needs the Steam client to start, so it probably won't run here.");
                     else if (steamapi == STEAM_API_OPTIONAL) note(px + 24, &ny, C_DIM, pw - 48, "This game ships Steam's library but doesn't need it to start. It may still look for Steam.");
+                    reqs_notes(game.app_id, px + 24, &ny, pw - 48);
                     if (!runtime) note(px + 24, &ny, C_BAD, pw - 48, "Autorun isn't installed yet. Press Play to set it up.");
                     if (!full_memory()) note(px + 24, &ny, C_WARN, pw - 48, "Applet mode gives games less memory. Open this app by holding R while starting a game.");
                     if (ny == y + 72) note(px + 24, &ny, C_GOOD, pw - 48, game.app_id == QUAKE3_APP ? "Starts the Windows version through Autorun at 1280x720." : "Starts through Autorun.");
@@ -2331,8 +2629,10 @@ int main(int argc, char **argv)
                 } else if (!av.windows) {
                     text_wrap(f_mid, px + 24, y, C_WARN, pw - 48, "Steam has no Windows version of this game for your account. Autorun only runs Windows games.");
                 } else {
+                    int ny;
                     text(f_big, px + 24, y, C_TEXT, AL_LEFT, 0, "Not installed");
-                    text_wrap(f_small, px + 24, y + 46, C_DIM, pw - 48, "Install downloads it from Steam to the SD card. Then press Play to start it with Autorun.");
+                    ny = y + 46 + text_wrap(f_small, px + 24, y + 46, C_DIM, pw - 48, "Install downloads it from Steam to the SD card. Then press Play to start it with Autorun.") + 10;
+                    reqs_notes(game.app_id, px + 24, &ny, pw - 48);
                 }
                 if (rv.app_id == game.app_id && rv.error && !rv.busy) text(f_small, px + 24, 560 + oy, C_BAD, AL_LEFT, 0, "Uninstall failed (error %u).", rv.error);
                 text_wrap(f_tiny, 800, 552 + oy, C_FAINT, 420, "No Steam Workshop: Workshop mods need the Steam client.");
@@ -2602,32 +2902,44 @@ int main(int argc, char **argv)
         if (want_play) {
             struct steam_cloud_view cv;
             want_play = 0;
+            l_t0 = now;
+            l_note[0] = 0;
+            steplog("launch: Play for app %u", (unsigned)play_app);
+            covers_background(0); /* the network and the SD card for the game */
             steam_provider_cloud_status(p, &cv);
+            cl_sel = 0;
+            cl_note = 0;
             if (st.state == STEAM_ONLINE) {
-                cl_sel = 0;
-                cl_note = 0;
                 if (!(cv.app_id == play_app && cv.state == STEAM_SYNC_WORKING)) cl_note = !steam_provider_cloud_sync(p, play_app, 0);
-                screen = S_CLOUD;
-            } else start_game = 1;
-        }
-        if (start_game) {
-            char why[256] = "";
-            start_game = 0;
-            /* a game's first start from SteamNX: the Fast preset, unless it has settings already */
-            if (ar.job == AUTORUN_IDLE && perf_auto(launch_exe)) steplog("perf: Fast preset set for app %u", (unsigned)play_app);
-            if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
-            else if (launch(launch_exe, why, sizeof(why))) {
-                steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
-                recent_add(play_app);
-                quit = 1;
+                l_phase = L_SYNC;
+                screen = cl_note ? S_CLOUD : S_LAUNCH;
+            } else {
+                l_phase = L_CHECK;
+                screen = S_LAUNCH;
             }
-            if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
+        }
+        if (start_game) { /* cloud saves are done or skipped */
+            start_game = 0;
+            l_phase = L_CHECK;
+            screen = S_LAUNCH;
         }
         /* + leaves from every screen, asking first while a download runs. */
         if (ask_exit) {
             ask_exit = 0;
             if (screen != S_CONFIRM && dl.app_id && steam_download_active(dl.state)) { confirm = C_EXIT_DL; back = screen; screen = S_CONFIRM; dlg_sel = 0; }
             else if (screen != S_CONFIRM) quit = 1;
+        }
+        /* A new message while chat isn't on screen. */
+        {
+            struct steam_chat_view ncv;
+            steam_provider_chat_status(p, &ncv);
+            if (ncv.new_count != chat_seen) {
+                if (screen != S_CHAT && ncv.new_from && screen != S_LAUNCH) {
+                    snprintf(toast, sizeof(toast), "New message from a friend. Open Friends and chat in the menu to read it.");
+                    toast_until = now + 5000;
+                }
+                chat_seen = ncv.new_count;
+            }
         }
         /* Saves that changed on both sides, found after sign-in. */
         {
@@ -2673,13 +2985,33 @@ int main(int argc, char **argv)
     }
 
     steplog("main: closing");
+    /* Starting a game: the loading screen goes on while each part stops, and
+     * the log says how long each took. */
+#define CLOSING(frac, what)                                                                  \
+    do {                                                                                     \
+        if (launching) {                                                                     \
+            const struct steam_game *lg = find_game(play_app);                              \
+            steplog("launch: %s, %u ms after Play", what, (unsigned)(SDL_GetTicks() - l_t0)); \
+            launch_screen(lg ? lg : game.app_id == play_app ? &game : NULL, play_app,        \
+                          frac < 1 ? "Closing SteamNX" : "Starting with Autorun", frac,      \
+                          frac < 1 ? l_note : "Autorun loads the game now. The screen can stay dark until the game shows its first picture."); \
+            SDL_RenderPresent(ren);                                                          \
+        }                                                                                    \
+    } while (0)
+    CLOSING(0.7, "closing");
     logshare_stop();
     self_update_stop(); /* a download is cancelled; a swap of the files finishes first */
     autorun_setup_stop(); /* a download is cancelled; an install is never left half done */
+    CLOSING(0.75, "updaters stopped");
     /* Stops the Steam thread; a running download keeps what it verified. */
     steam_provider_destroy(p);
-    covers_stop();
+    CLOSING(0.9, "Steam connection closed");
     news_stop();
+    reqs_stop();
+    CLOSING(1.0, "handing over to Autorun");
+    covers_stop();
+    steplog("main: covers stopped");
+#undef CLOSING
     ui_quit();
     free(lib);
     free(tab_list[0]);

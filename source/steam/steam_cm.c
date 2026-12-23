@@ -31,7 +31,24 @@ struct steam_cm {
     steam_cm_part_fn part;
     void *part_context;
     int part_state;
+    /* Messages Steam sends by itself that someone listens for (friends, chat). */
+    steam_cm_listen_fn listen;
+    void *listen_context;
 };
+void steam_cm_listen(struct steam_cm *c,steam_cm_listen_fn fn,void *context){if(c){c->listen=fn;c->listen_context=context;}}
+/* The method name in a header (field 12), for Steam's service notifications. */
+static int method_name(const unsigned char *data,size_t size,char *out,size_t cap)
+{
+    struct steam_wire_reader r;struct steam_wire_field f;uint32_t header;
+    out[0]=0;
+    if(size<8)return 0;
+    header=(uint32_t)data[4]|(uint32_t)data[5]<<8|(uint32_t)data[6]<<16|(uint32_t)data[7]<<24;
+    if(header>size-8)return 0;
+    r=(struct steam_wire_reader){data+8,header,0,0};
+    while(steam_wire_next(&r,&f)==1)
+        if(f.number==12&&f.type==2&&f.size<cap){memcpy(out,f.data,f.size);out[f.size]=0;return 1;}
+    return 0;
+}
 static uint64_t now_ms(void)
 { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000; }
 static void pause_io(void)
@@ -114,6 +131,13 @@ static void packet(struct steam_cm *c,const unsigned char *data,size_t size,unsi
         if(m.body_size&&!copy){c->error=5;return;}
         if(m.body_size)memcpy(copy,m.body,m.body_size);
         steam_secret_clear(c->licenses,c->licenses_size);free(c->licenses);c->licenses=copy;c->licenses_size=m.body_size;c->licenses_seen=1;
+        return;
+    }
+    if (c->listen && (m.type==766||m.type==767||m.type==5427||m.type==146)) {
+        char name[80];
+        /* 146 is a service notification: only incoming friend messages are passed on */
+        if(m.type!=146||(method_name(data,size,name,sizeof(name))&&!strcmp(name,"FriendMessagesClient.IncomingMessage#1")))
+            c->listen(c->listen_context,m.type,m.body,m.body_size);
         return;
     }
     if (c->part && c->wanted_job && m.target_job==c->wanted_job) {
@@ -201,7 +225,8 @@ static int request(struct steam_cm *c,uint32_t type,const char *method,uint64_t 
 int steam_cm_call(struct steam_cm *c,enum steam_service method,uint64_t id,uint32_t session,uint64_t job,const void *body,size_t size,struct steam_cm_message *reply)
 {
     static const char *const names[]={"Player.GetOwnedGames#1","ContentServerDirectory.GetManifestRequestCode#1","ContentServerDirectory.GetServersForSteamPipe#1","ContentServerDirectory.GetCDNAuthToken#1","FamilyGroups.GetFamilyGroupForUser#1","FamilyGroups.GetSharedLibraryApps#1",
-        "Cloud.GetAppFileChangelist#1","Cloud.ClientFileDownload#1","Cloud.BeginAppUploadBatch#1","Cloud.ClientBeginFileUpload#1","Cloud.ClientCommitFileUpload#1","Cloud.CompleteAppUploadBatchBlocking#1"};
+        "Cloud.GetAppFileChangelist#1","Cloud.ClientFileDownload#1","Cloud.BeginAppUploadBatch#1","Cloud.ClientBeginFileUpload#1","Cloud.ClientCommitFileUpload#1","Cloud.CompleteAppUploadBatchBlocking#1",
+        "FriendMessages.SendMessage#1","FriendMessages.GetRecentMessages#1"};
     if((unsigned int)method>=sizeof(names)/sizeof(names[0]))return 0;
     return request(c,151,names[method],id,session,job,body,size,reply);
 }

@@ -8,9 +8,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SRC="$HERE/../source"
 OUT="$HERE/../screenshots"
 RUN=$(mktemp -d)
-cc -std=gnu11 -O1 -Wall -Wextra ${CFLAGS_EXTRA:-} -DCOVERS_OFFLINE -DSTEAMNX_VERSION=\"1.2.3\" -I"$HERE" -I"$SRC" -I"$SRC/steam" \
-   "$SRC/main.c" "$SRC/ui.c" "$SRC/covers.c" "$SRC/pe_scan.c" "$SRC/perf.c" "$SRC/logshare.c" "$HERE/preview.c" "$SRC/qrcodegen.c" "$SRC/steplog.c" "$SRC/steam/steam_library.c" "$SRC/steam/steam_wire.c" \
-   $(pkg-config --cflags --libs sdl2 SDL2_ttf SDL2_image) -lm -o "$RUN/preview"
+cc -std=gnu11 -O1 -Wall -Wextra ${CFLAGS_EXTRA:-} -DCOVERS_OFFLINE -DSTEAMNX_VERSION=\"1.2.4\" -I"$HERE" -I"$SRC" -I"$SRC/steam" \
+   "$SRC/main.c" "$SRC/ui.c" "$SRC/covers.c" "$SRC/pe_scan.c" "$SRC/perf.c" "$SRC/logshare.c" "$HERE/preview.c" "$SRC/qrcodegen.c" "$SRC/steplog.c" "$SRC/steam/steam_library.c" "$SRC/steam/steam_wire.c" "$SRC/steam/steam_chat.c" \
+   $(pkg-config --cflags --libs sdl2 SDL2_ttf SDL2_image) -lz -lm -o "$RUN/preview"
 python3 -I "$HERE/sample-art.py" "$RUN/sdmc:/switch/wine/steam/covers"
 # A pretend SD card layout so the installed-game screens have files to show.
 G="$RUN/sdmc:/switch/wine/drive_c/Steam/Quake 3 Arena"

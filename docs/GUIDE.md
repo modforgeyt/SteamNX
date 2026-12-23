@@ -50,13 +50,16 @@ Update.
    those games. Up and down switch rows, **A** opens a game or a post, **Y**
    shows all news, **X** opens Autorun, **+** exits.
 3. **-** (or the button at the top left) opens the side menu on any main
-   screen: Home, Library, What's new, Autorun, Update SteamNX, Log out, Exit.
+   screen: Home, Library, Friends and chat, What's new, Autorun, Update
+   SteamNX, Crash logs, Log out, Exit.
 4. The library is a grid of covers. **L / R** switch between **Installed** and
    **Not installed**. Move with the D-pad or left stick (hold to scroll),
    **A** opens a game, **Y** searches, **B** clears the search (or goes back
    Home), **ZR** refreshes. Tiles show Installed, Paused, download progress
    and Family (shared through Steam Family). Touch works too: tap a tile to
-   pick it, tap again to open it.
+   pick it, tap again to open it. Covers load several at a time, and the rest
+   of the library's covers are prepared in the background (paused while a
+   game downloads), so scrolling finds them ready.
 5. On a game page, move left and right between the buttons and press **A**.
    Press down to scroll to the game's **Updates and news** (patch notes,
    events) and **A** to read a post; **B** goes back to the top.
@@ -64,6 +67,9 @@ Update.
      space first), then **Pause**, **Resume**, **Start over**, **Delete
      download**. Leaving the app keeps what was downloaded; open the game and
      choose Resume download.
+   - Before you install, the page says what Steam's store lists that stops a
+     game here: a minimum memory above the Switch's 4 GB, Valve Anti-Cheat,
+     or an account with the game's maker.
    - Installed: **Play** (hands the game to Autorun), **Properties** (size,
      folder, program to start, launch options), **Verify and update** (checks
      every file against Steam and fetches anything missing, damaged or
@@ -72,7 +78,20 @@ Update.
    Wi-Fi and battery.
 6. **Properties > Performance** picks a speed preset and the graphics path
    for one game. See "Every game you own" and "Performance" below.
-7. **Controller:** every screen works with the D-pad or left stick, **A**,
+7. **Play** opens a loading screen with the game's art and a bar that follows
+   the real steps: syncing cloud saves, checking the game files, then closing
+   SteamNX. Then Autorun loads the game; the screen can stay dark until the
+   game draws its first picture, because Autorun has no loading screen of its
+   own.
+8. **Friends and chat** (in the side menu) lists your Steam friends with who
+   is online or playing, and one-to-one messages with recent history. Up and
+   down pick a friend, **A** opens the conversation, **A** again writes a
+   message with the Switch keyboard, up and down scroll, **B** goes back.
+   Opening it shows you as Online to your friends. A message goes out only
+   when you type it and confirm the keyboard. Chat closes when a game starts,
+   because SteamNX closes then. Group chats, voice, pictures and invites
+   aren't supported.
+9. **Controller:** every screen works with the D-pad or left stick, **A**,
    **B** to go back and **+** to exit (it asks first while a download runs).
    Handheld, attached or detached Joy-Cons and a Pro Controller all work,
    whichever player number the Switch gave them. Touch works too.
@@ -132,6 +151,16 @@ per-game menu uses; any other lines in it are kept. None of this has been
 tried with a game on a real Switch yet: if a game gets worse or breaks, pick
 **Autorun default** (or **Compatible**).
 
+- **Low (big games)**: the first time you play a big game (8 GB or more on
+  the card, or a minimum memory above 4 GB on Steam's store page), SteamNX
+  sets **Low memory** instead of Fast, turns on **FSR upscaling** and **Cap
+  at 30 fps** unless the game's file already says otherwise, and for Unity
+  and Source games with no launch options yet asks for a 960x540 picture
+  with their own documented options (`-screen-width 960 -screen-height 540
+  -screen-fullscreen 1`, or `-w 960 -h 540`) in `<name>.args.txt`, which FSR
+  scales up. If the game doesn't start or looks wrong, pick another preset
+  and clear the launch options in Properties. Texture quality is in each
+  game's own settings menu; SteamNX doesn't change it.
 - **Fast** is set the first time you play a game from SteamNX, unless you
   already picked a preset or the game has speed settings from Autorun's menu:
   `sync=horizon` (Autorun's faster thread waits), `lazy-file-views=1`
@@ -191,6 +220,11 @@ signing in. **Crash logs** is also on the sign-in screen and in the side menu.
 - The address has a random part made each time the screen opens, so only
   someone who sees the screen can use it. It works only while the screen is
   open, answers only for those few files, and stops after 64 wrong addresses.
+- `autorun-log.txt` is the end of Autorun's newest log: how the game's last
+  start went. Its `[PROGRESS]` lines, every 10 seconds, show how long the
+  game spent reading the SD card and how many frames it drew, which shows
+  where a slow game spends its time. SteamNX's own log times each step from
+  Play to the hand-over to Autorun (`launch:` lines).
 - **Continue to sign-in** (or B) closes it, then signs in as usual.
 
 ## First test: Quake III Arena (AppID 2200)
@@ -240,16 +274,24 @@ close straight away, and did sound and the controller work.
   if the game only ships the DLL, the game page says it may still look for
   Steam.
 - Steam Workshop isn't supported: most Workshop games load mods through the
-  Steam client. No achievements or Steam friends/online. Cloud saves only
-  for games that use Steam Auto-Cloud (see "Cloud saves").
+  Steam client. No achievements. Cloud saves only for games that use Steam
+  Auto-Cloud (see "Cloud saves").
+- Online play: Autorun gives games the Switch's network, so a game with its
+  own online servers and no Steam sign-in or anti-cheat might play online.
+  Games that sign in to Steam for online play, and games with anti-cheat
+  (Valve Anti-Cheat, Easy Anti-Cheat, BattlEye and others), won't. This
+  hasn't been tried on a real Switch.
+- Big recent games such as Counter-Strike 2 won't run: they need more memory
+  than the Switch has, and the Steam client and anti-cheat.
 - Only games with a Windows version can be installed and started.
 
 ## Where things go
 
 - Games: `sdmc:/switch/wine/drive_c/Steam/<game>/` (Autorun's C: drive).
 - Download work files: `sdmc:/switch/wine/steam/`.
-- Cover pictures: `sdmc:/switch/wine/steam/covers/` (delete the folder to
-  fetch them again).
+- Cover pictures: `sdmc:/switch/wine/steam/covers/`, the downloaded picture
+  and the finished tile (`<game number>.tile`, compressed) for each game,
+  about 100 to 200 KB a game (delete the folder to fetch them again).
 - Error log (numbers only, no account data): `sdmc:/switch/wine/logs/`.
 - Recent games list (game numbers only): `sdmc:/switch/wine/steam/recent.txt`.
 - App kinds list (app numbers and names): `sdmc:/switch/wine/steam/app-kinds.txt`.
@@ -266,6 +308,8 @@ close straight away, and did sound and the controller work.
 - Cloud saves: each game's sync record `sdmc:/switch/wine/steam/cloud/<game
   number>.state` (file names and SHA-1s), `<game number>.played` until its
   saves go up, and the copies in `sdmc:/switch/wine/steam/cloud-backups/`.
+- Friends and messages are kept in memory only, never on the SD card, and
+  are gone when SteamNX closes or you log out.
 - Saved sign-in, only if "Stay signed in" is Yes:
   `sdmc:/switch/wine/steam-session.vault`.
 
@@ -299,6 +343,15 @@ close straight away, and did sound and the controller work.
   holds only the game's number, never your account or sign-in. Posts are
   shown as plain text: HTML, BBCode, pictures, video and links are stripped,
   nothing in a post is opened or run, and news is kept in memory only.
+- Chat uses your own signed-in Steam connection. Friends' names and messages
+  are other people's text: they are cut to a fixed length, made valid text,
+  and control characters and hidden direction marks are replaced. Nothing in
+  a message is opened or followed, and message text is never written to the
+  log or the shared crash logs. Only friends' messages are shown.
+- The game page's notes come from Steam's public store page
+  (`store.steampowered.com/api/appdetails`) over HTTPS with certificate
+  checks on, no redirects and a 512 KB limit. The request holds only the
+  game's number. Only three things are kept from it, in memory.
 - Cloud saves use your own signed-in session. File transfers go only to the
   storage address Steam gives for each file, over HTTPS with certificate
   checks on, no redirects; those signed addresses are never logged. Each

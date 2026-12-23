@@ -14,7 +14,9 @@ Download your own Steam games on a modded Nintendo Switch and play them through 
 - Your Steam library, including Steam Family games
 - Download, update and uninstall games
 - Steam Cloud saves for games that use Auto-Cloud
-- Speed presets for each game
+- Speed presets for each game, with low settings set by themselves for big games
+- A loading screen after Play
+- Steam friends and chat
 - Updates itself from GitHub
 
 Games that need the Steam client running usually won't start.

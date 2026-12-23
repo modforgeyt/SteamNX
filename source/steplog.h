@@ -8,6 +8,6 @@
 void steplog_start(const char *folder); /* the folder must exist */
 void steplog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Logs a line only the first time this flag is seen, for steps that repeat. */
-#define steplog_once(...) do { static int once_; if (!once_) { once_ = 1; steplog(__VA_ARGS__); } } while (0)
+#define steplog_once(...) do { static int once_; if (!__atomic_exchange_n(&once_, 1, __ATOMIC_RELAXED)) steplog(__VA_ARGS__); } while (0)
 
 #endif
