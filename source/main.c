@@ -690,6 +690,41 @@ static void reqs_notes(uint32_t app, int x, int *y, int wrap)
     if (r.other_account) note(x, y, C_DIM, wrap, "Needs an account with the game's maker, which may need its own launcher.");
 }
 
+/* Shhh. Drawn with circles and lines only, no picture files. */
+static void turkey(Uint32 now)
+{
+    static const SDL_Color feathers[] = {{196, 72, 44, 255}, {226, 140, 46, 255}, {238, 196, 70, 255}, {150, 86, 46, 255}};
+    double bob = sin(now / 180.0) * 6, wag = sin(now / 260.0) * 4;
+    int cx = SW / 2, cy = 330 + (int)bob, i, k;
+    fill(0, 0, SW, SH, (SDL_Color){10, 14, 20, 235});
+    /* tail: rings of feathers in a fan */
+    for (k = 0; k < 3; ++k) {
+        int r = 210 - k * 45, size = 64 - k * 10;
+        for (i = 0; i <= 8; ++i) {
+            double a = M_PI * (0.08 + 0.84 * i / 8.0) + wag * 0.01;
+            int fx2 = cx + (int)(cos(a) * r) - size / 2, fy2 = cy - 20 - (int)(sin(a) * r * 0.9) - size / 2;
+            rrect(fx2, fy2, size, (int)(size * 1.5), size / 2, feathers[(i + k) % 4]);
+        }
+    }
+    /* body, wing and legs */
+    rrect(cx - 30, cy + 150, 10, 60, 4, (SDL_Color){226, 160, 40, 255});
+    rrect(cx + 20, cy + 150, 10, 60, 4, (SDL_Color){226, 160, 40, 255});
+    rrect(cx - 50, cy + 204, 40, 10, 4, (SDL_Color){226, 160, 40, 255});
+    rrect(cx + 10, cy + 204, 40, 10, 4, (SDL_Color){226, 160, 40, 255});
+    rrect(cx - 110, cy - 20, 220, 190, 95, (SDL_Color){122, 70, 38, 255});
+    rrect(cx - 60, cy + 30, 120, 110, 55, (SDL_Color){150, 92, 52, 255});
+    /* head */
+    rrect(cx - 48, cy - 120, 96, 110, 48, (SDL_Color){140, 84, 48, 255});
+    rrect(cx - 26, cy - 92, 18, 18, 9, C_WHITE);
+    rrect(cx + 8, cy - 92, 18, 18, 9, C_WHITE);
+    rrect(cx - 20, cy - 86, 9, 9, 4, (SDL_Color){20, 20, 24, 255});
+    rrect(cx + 14, cy - 86, 9, 9, 4, (SDL_Color){20, 20, 24, 255});
+    for (i = 0; i < 14; ++i) fill(cx - 14 + i, cy - 66 + i / 2, 28 - 2 * i > 0 ? 28 - 2 * i : 1, 2, (SDL_Color){238, 176, 40, 255}); /* beak */
+    rrect(cx + 4, cy - 52, 16, 34, 8, (SDL_Color){206, 48, 52, 255}); /* wattle */
+    text(f_title, cx, 580, C_TEXT, AL_CENTER, 0, "Gobble gobble!");
+    text(f_small, cx, 640, C_DIM, AL_CENTER, 0, "You found the secret turkey. Press B to go back.");
+}
+
 static void toast_draw(const char *s)
 {
     int w = text_width(f_small, s) + 56;
@@ -985,6 +1020,8 @@ int main(int argc, char **argv)
     int launching = 0;
     Uint32 l_t0 = 0;
     char l_note[200] = "";
+    int egg_on = 0, egg_taps = 0;
+    Uint32 egg_at = 0;
     /* Friends and chat: a copy of what Steam sent, taken when it changes. */
     static struct steam_chat chat;
     unsigned chat_gen = ~0u, chat_seen = 0;
@@ -1202,6 +1239,11 @@ int main(int argc, char **argv)
                 feed_build(fa, fn);
             }
         }
+        if (egg_on) {
+            if (down & (HidNpadButton_B | HidNpadButton_A | HidNpadButton_Plus) || tap >= 0) egg_on = 0;
+            down = 0;
+            tap = -1;
+        }
         /* The side menu, opened with - or the button at the top left. While
          * it's open, the screen under it gets no input. */
         if (screen != S_HOME && screen != S_LIBRARY && screen != S_NEWS && screen != S_ARTICLE && screen != S_GAME && screen != S_CHAT) menu_open = 0;
@@ -1217,7 +1259,12 @@ int main(int argc, char **argv)
             tap = -1;
             if (mt >= H_MENU_ITEM && mt < H_MENU_ITEM + M_COUNT) { menu_sel = mt - H_MENU_ITEM; md |= HidNpadButton_A; }
             if (mt == H_MENU_CLOSE || (md & (HidNpadButton_B | HidNpadButton_Minus))) menu_open = 0;
-            else {
+            else if (md & HidNpadButton_Y) {
+                /* nothing on the menu uses Y */
+                if ((Uint32)(now - egg_at) > 3000) egg_taps = 0;
+                egg_at = now;
+                if (++egg_taps >= 5) { egg_taps = 0; egg_on = 1; menu_open = 0; }
+            } else {
                 if ((md & HidNpadButton_AnyUp) && menu_sel > 0) --menu_sel;
                 if ((md & HidNpadButton_AnyDown) && menu_sel + 1 < M_COUNT) ++menu_sel;
                 if (md & HidNpadButton_A) {
@@ -2974,6 +3021,7 @@ int main(int argc, char **argv)
             hint_bar(h, 2);
         } else menu_anim = 0;
         if (down) info.at = now - 2000; /* look at the SD card again after any button */
+        if (egg_on) turkey(now);
         if (toast[0] && (Sint32)(toast_until - now) > 0) toast_draw(toast);
         covers_want(want, (const char (*)[41])want_icon, nwant);
 #undef WANT
