@@ -62,10 +62,10 @@ static const char *const box64_ours[] = {
  * NULL writes no file. Every one is also in box64_ours, so it is known later. */
 static const char *const box64_for[PERF_COUNT] = {
     NULL,                                     /* Autorun default */
-    box64_lines,                              /* Fast: bigger blocks */
+    NULL,                                     /* Fast: Autorun's own Box64 options, which its tests are run with */
     "BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=1024\nBOX64_DYNAREC_SAFEFLAGS=0\nBOX64_DYNAREC_WEAKBARRIER=2\nBOX64_DYNAREC_X87DOUBLE=1\n", /* Fastest */
     "BOX64_DYNAREC_BIGBLOCK=1\nBOX64_DYNAREC_STRONGMEM=1\nBOX64_DYNAREC_SAFEFLAGS=2\nBOX64_DYNAREC_FASTNAN=0\nBOX64_DYNAREC_FASTROUND=0\nBOX64_DYNAREC_CALLRET=0\n", /* Compatible */
-    box64_lines,                              /* Box64 */
+    NULL,                                     /* Box64: the same */
     "BOX64_DYNAREC_PURGE=1\n",               /* Low memory */
 };
 static int box64_only; /* the Autorun on the card runs games through Box64 */
@@ -75,10 +75,10 @@ const char *perf_name(int k) { return k >= 0 && k < PERF_COUNT ? presets[k].name
 /* The same presets on a Box64 build, where only Box64's own options change. */
 static const char *const about_box64[PERF_COUNT] = {
     "Autorun's own settings. Use it if a preset makes the game worse.",
-    "Bigger blocks of translated code in Box64, which this Autorun runs games with. SteamNX sets this the first time you play a game.",
+    "Autorun's own Box64 settings, which this Autorun runs games with, and nothing more. SteamNX sets this the first time you play a game.",
     "Fast, plus faster flag and x87 math handling in Box64. Can break a few games.",
     "Slower, but closer to a real PC: strict memory order, safe flags and exact math in Box64. Try it if a game crashes, freezes or draws wrong.",
-    "Bigger blocks of translated code in Box64, the same as Fast on this Autorun.",
+    "This Autorun always runs games with Box64: the same as Fast here.",
     "Box64 drops translated code it hasn't used for a while. For big games that close or crash after a while.",
 };
 const char *perf_about(int k) { return k >= 0 && k < PERF_COUNT ? box64_only ? about_box64[k] : presets[k].about : ""; }
@@ -232,7 +232,7 @@ int perf_read(const char *exe, struct perf_state *s)
                     if (!strcasecmp(presets[k].keys[j].key, managed[i])) want = presets[k].keys[j].value;
                 if (perf_kv_get(text, managed[i], have, sizeof(have)) ? !want || strcasecmp(have, want) : want != NULL) same = 0;
             }
-            if ((k == PERF_BOX64 || (box64_only && box64_for[k])) && s->own_box64) same = 0;
+            if (((k == PERF_BOX64 && !box64_only) || (box64_only && box64_for[k])) && s->own_box64) same = 0;
             if (same) s->preset = k;
         }
     } else {
@@ -266,7 +266,7 @@ int perf_set_preset(const char *exe, int k, char *why, size_t whylen)
     if (!perf_kv_set(text, sizeof(text), "steamnx-preset", presets[k].id)) goto full;
     /* Box64's own file: written for the Box64 preset, removed otherwise if
      * SteamNX wrote it; the player's own is kept as .box64.txt.old once. */
-    if (k == PERF_BOX64 || (box64_only && box64_for[k])) {
+    if ((k == PERF_BOX64 && !box64_only) || (box64_only && box64_for[k])) {
         if (!ours) {
             snprintf(old, sizeof(old), "%s.old", bpath);
             if (!lstat(old, &st)) { if (why) snprintf(why, whylen, "The game has its own Box64 settings and a .old copy already exists. Nothing was changed."); return 0; }
@@ -362,7 +362,10 @@ int perf_sync_box64(const char *exe)
     if (!box64_only || !perf_read(exe, &s) || s.preset < 0 || s.own_box64 ||
         !side_path(exe, ".box64.txt", bpath, sizeof(bpath))) return 0;
     want = box64_for[s.preset];
-    if (!want) return 0;
+    if (!want) { /* a file an earlier SteamNX wrote for this preset goes */
+        struct stat st;
+        return !lstat(bpath, &st) && !remove(bpath) ? 1 : 0;
+    }
     if (load(bpath, text, sizeof(text)) >= 0 && !strcmp(text, want)) return 0;
     return store(bpath, want) ? 1 : 0;
 }

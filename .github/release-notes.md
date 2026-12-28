@@ -1,4 +1,3 @@
-- Crash logs now include the last game's own log
-- Crash reports say which app they are from
-- Speed presets work with the released Autorun
-- Checks Autorun's files before starting a game
+- Crash logs show everything about the last game start in one go
+- Fast preset keeps Autorun's own Box64 settings
+- Smoother Autorun screen

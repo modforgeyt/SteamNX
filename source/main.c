@@ -328,8 +328,15 @@ static void find_exes(const char *dir, int depth)
 static char autorun_name[64];
 static int autorun_kind_get(void)
 {
-    int kind = autorun_build(RUNTIME, "sdmc:/switch/SteamNX/autorun-build.txt", autorun_name, sizeof(autorun_name));
+    /* looked up at most every two seconds: screens ask for it every frame */
+    static int kind = AUTORUN_NONE, known;
+    static Uint32 at;
+    Uint32 now = SDL_GetTicks();
+    if (known && (Sint32)(now - at) < 2000) return kind;
+    kind = autorun_build(RUNTIME, "sdmc:/switch/SteamNX/autorun-build.txt", autorun_name, sizeof(autorun_name));
     perf_set_box64_only(kind == AUTORUN_BOX64);
+    known = 1;
+    at = now;
     return kind;
 }
 
@@ -1904,8 +1911,8 @@ int main(int argc, char **argv)
                     y += text_wrap(f_small, 140, y, C_TEXT, 560, "On a phone or computer on the same Wi-Fi, scan the code or open this address:") + 8;
                     text(f_bold, 140, y, C_ACCENT, AL_LEFT, 560, "%s", lgv.url);
                     y += 44;
-                    y += text_wrap(f_tiny, 140, y, C_FAINT, 560, "steamnx-logs.txt has SteamNX's last two logs, the last game's own log from Autorun, Autorun's own log%s in one file. Memory dumps and anything that looks like a sign-in token are left out. Only this address works, and only while this screen is open.",
-                                   lgv.crash_from == 1 ? " and SteamNX's newest crash report" : lgv.crash_from == 2 ? " and Autorun's newest crash report" : "") + 10;
+                    y += text_wrap(f_tiny, 140, y, C_FAINT, 560, "steamnx-logs.txt has what is on the card for the last game, SteamNX's last two logs, the game's own log from Autorun, Autorun's other logs%s in one file. Memory dumps and anything that looks like a sign-in token are left out. Only this address works, and only while this screen is open.",
+                                   " and the crash reports since the last Play") + 10;
                     if (lgv.served) text(f_small, 140, y, C_GOOD, AL_LEFT, 560, "Sent %u file%s", lgv.served, lgv.served == 1 ? "" : "s");
                 } else {
                     const char *why = lgv.error == 1 ? "Connect the Switch to Wi-Fi to send the logs. SteamNX looks again every few seconds."
@@ -2115,7 +2122,7 @@ int main(int argc, char **argv)
                     if ((got = perf_auto(launch_exe, big)))
                         steplog("perf: %s preset set for app %u", got == 2 ? "Low (big game)" : "Fast", (unsigned)play_app);
                     if (got == 2) snprintf(l_note, sizeof(l_note), "Big game: SteamNX set low settings to help it run. You can change them in Properties, Performance.");
-                    if (perf_sync_box64(launch_exe)) steplog("perf: Box64 options written for app %u", (unsigned)play_app);
+                    if (perf_sync_box64(launch_exe)) steplog("perf: Box64 options file updated for app %u", (unsigned)play_app);
                     /* what would send the game straight to Autorun's menu */
                     if (kind != AUTORUN_NONE && !autorun_ready(ROOT, machine == 64 ? 64 : 32, kind, perf_uses_box64(launch_exe), why, sizeof(why)))
                         steplog("launch: Autorun not ready");

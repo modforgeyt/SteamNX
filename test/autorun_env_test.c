@@ -8,7 +8,7 @@
 #include <unistd.h>
 static void put(const char *p, const char *t){FILE*f=fopen(p,"wb");assert(f);fputs(t,f);fclose(f);}
 static char *get(const char *p){static char b[8192];FILE*f=fopen(p,"rb");if(!f)return NULL;size_t n=fread(b,1,sizeof b-1,f);b[n]=0;fclose(f);return b;}
-/* SteamNX 1.2.5: autorun_env.c and the Box64 side of perf.c, run in an empty folder.
+/* SteamNX 1.2.5 and 1.2.6: autorun_env.c and the Box64 side of perf.c, run in an empty folder.
  * cc -std=gnu11 -Isource test/autorun_env_test.c source/autorun_env.c source/perf.c */
 int main(void){
   char name[64], why[300];
@@ -51,8 +51,11 @@ int main(void){
   perf_set_box64_only(1);
   struct perf_state s; char w2[200];
   assert(perf_read("g/q.exe",&s) && s.preset==PERF_DEFAULT && s.d3d==PERF_D3D_WINE);
-  assert(perf_auto("g/q.exe",0)==1);
-  assert(!strcmp(get("g/q.box64.txt"),"BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=512\n"));
+  /* an old SteamNX's Fast file goes before Play: Fast is Autorun's own Box64 settings here */
+  put("g/q.box64.txt","BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=512\n");
+  assert(perf_auto("g/q.exe",0)==1 && !get("g/q.box64.txt"));
+  put("g/q.box64.txt","BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=512\n");
+  assert(perf_sync_box64("g/q.exe")==1 && !get("g/q.box64.txt"));
   assert(perf_read("g/q.exe",&s) && s.preset==PERF_FAST && !s.own_box64);
   assert(perf_set_preset("g/q.exe",PERF_LOW_MEMORY,w2,sizeof w2) && !strcmp(get("g/q.box64.txt"),"BOX64_DYNAREC_PURGE=1\n"));
   assert(perf_read("g/q.exe",&s) && s.preset==PERF_LOW_MEMORY);

@@ -1,4 +1,4 @@
 # Read by .github/workflows/publish-release.yml. For a new version, change
 # both lines and .github/release-notes.md, then start the workflow by hand.
-version=1.2.5
-nro_sha256=763b74277af5230a0a080340a0989a7887723bb7bfd8165d012cb4284c887d71
+version=1.2.6
+nro_sha256=8862651816d52c4b11d2db1bb1130c903ec5114c4aa9d9a3e80c697d8a6616a7

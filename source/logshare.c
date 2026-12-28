@@ -11,12 +11,14 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <unistd.h>
 #ifdef __SWITCH__
@@ -32,9 +34,9 @@
 #define PORT_LAST 8089
 #define BAD_MAX 64 /* wrong addresses before sharing stops by itself */
 
-enum { F_ALL = 1, F_LOG, F_PREVIOUS, F_GAME, F_PROGRAM, F_AUTORUN, F_CRASH, F_COUNT };
-static const char *const names[F_COUNT] = {"", "steamnx-logs.txt", "log.txt", "log-previous.txt", "game-log.txt",
-                                           "other-program-log.txt", "autorun-log.txt", "crash-report.txt"};
+enum { F_ALL = 1, F_SETUP, F_LOG, F_PREVIOUS, F_GAME, F_PROGRAM, F_AUTORUN, F_CRASH, F_COUNT };
+static const char *const names[F_COUNT] = {"", "steamnx-logs.txt", "setup.txt", "log.txt", "log-previous.txt", "game-log.txt",
+                                           "other-program-logs.txt", "autorun-log.txt", "crash-report.txt"};
 
 static struct {
     SDL_Thread *thread;
@@ -111,8 +113,8 @@ size_t logshare_clean(char *text, size_t n)
     return w;
 }
 
-/* The first megabyte, or with tail the last one, starting at a whole line. */
-static char *load_part(const char *path, size_t *size, int tail)
+/* The first cap bytes, or with tail the last ones, starting at a whole line. */
+static char *load_cap(const char *path, size_t *size, int tail, size_t cap)
 {
     FILE *f = fopen(path, "rb");
     char *buf;
@@ -120,12 +122,12 @@ static char *load_part(const char *path, size_t *size, int tail)
     long end;
     *size = 0;
     if (!f) return NULL;
-    if (tail && !fseek(f, 0, SEEK_END) && (end = ftell(f)) > (long)FILE_MAX) {
-        if (fseek(f, end - (long)FILE_MAX, SEEK_SET)) { fclose(f); return NULL; }
+    if (tail && !fseek(f, 0, SEEK_END) && (end = ftell(f)) > (long)cap) {
+        if (fseek(f, end - (long)cap, SEEK_SET)) { fclose(f); return NULL; }
         skip = 1;
     } else rewind(f);
-    if (!(buf = malloc(FILE_MAX + 1))) { fclose(f); return NULL; }
-    n = fread(buf, 1, FILE_MAX, f);
+    if (!(buf = malloc(cap + 1))) { fclose(f); return NULL; }
+    n = fread(buf, 1, cap, f);
     fclose(f);
     if (skip) { /* drop the cut first line */
         size_t k = 0;
@@ -141,6 +143,7 @@ static char *load_part(const char *path, size_t *size, int tail)
     *size = n;
     return buf;
 }
+static char *load_part(const char *path, size_t *size, int tail) { return load_cap(path, size, tail, FILE_MAX); }
 static char *load(const char *path, size_t *size) { return load_part(path, size, 0); }
 
 /* A part made of a few lines that say what it is, then the text (which may be NULL). */
@@ -252,28 +255,139 @@ static int game_log(const char *dir, const char *exe, char *out, size_t cap, cha
     return found;
 }
 
+/* A growing text buffer for setup.txt. */
+struct text { char *p; size_t n, cap; };
+static void addf(struct text *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void addf(struct text *t, const char *fmt, ...)
+{
+    va_list ap;
+    int w;
+    if (!t->p) return;
+    va_start(ap, fmt);
+    w = vsnprintf(t->p + t->n, t->cap - t->n, fmt, ap);
+    va_end(ap);
+    if (w > 0) t->n += (size_t)w < t->cap - t->n ? (size_t)w : t->cap - t->n - 1;
+}
+/* A small text file, cut at cap and cleaned like the logs. */
+static void add_file(struct text *t, const char *label, const char *path, size_t cap)
+{
+    size_t n;
+    char *b = load_cap(path, &n, 0, cap);
+    if (!b) { addf(t, "%s (%s): none\n", label, strrchr(path, '/') ? strrchr(path, '/') + 1 : path); return; }
+    addf(t, "%s (%s):\n%.*s%s\n", label, strrchr(path, '/') ? strrchr(path, '/') + 1 : path, (int)n, b, n && b[n - 1] != '\n' ? "\n" : "");
+    free(b);
+}
+/* Names and sizes in a folder, two levels down. */
+static void add_listing(struct text *t, const char *dir, int depth, int *left)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    if (!d) { if (!depth) addf(t, "  (can't open the folder)\n"); return; }
+    while (*left > 0 && (e = readdir(d))) {
+        char p[700];
+        struct stat st;
+        if (e->d_name[0] == '.' || (size_t)snprintf(p, sizeof(p), "%s/%s", dir, e->d_name) >= sizeof(p) || stat(p, &st)) continue;
+        --*left;
+        addf(t, "  %*s%s%s %lld\n", depth * 2, "", e->d_name, S_ISDIR(st.st_mode) ? "/" : "", S_ISDIR(st.st_mode) ? 0LL : (long long)st.st_size);
+        if (S_ISDIR(st.st_mode) && depth < 1) add_listing(t, p, depth + 1, left);
+    }
+    if (*left <= 0) addf(t, "  (more not listed)\n");
+    closedir(d);
+}
+static void side(char *out, size_t cap, const char *exe, const char *suffix)
+{
+    size_t n = strlen(exe);
+    if (n > 4 && !strcasecmp(exe + n - 4, ".exe") && n - 4 + strlen(suffix) < cap) {
+        memcpy(out, exe, n - 4);
+        strcpy(out + n - 4, suffix);
+    } else out[0] = 0;
+}
+
+/* What the card holds for the last start: which Autorun, its Windows files,
+ * the game's folder and the files SteamNX and Autorun keep beside it. */
+static char *setup_part(const char *folder, const char *root, const char *exe, int played, size_t *size)
+{
+    struct text t = {malloc(96 * 1024), 0, 96 * 1024};
+    char p[700], name[64], why[300];
+    struct statvfs vf;
+    int kind, left = 300;
+    if (!t.p) { *size = 0; return NULL; }
+    t.p[0] = 0;
+    addf(&t, "SteamNX %s\n", STEAMNX_VERSION);
+    {
+        char cache[700];
+        snprintf(cache, sizeof(cache), "%s/autorun-build.txt", folder);
+        snprintf(p, sizeof(p), "%s/wine-nx-runtime.nro", root);
+        kind = autorun_build(p, cache, name, sizeof(name));
+    }
+    addf(&t, "Autorun build: %s (%s)\n", name[0] ? name : "not found",
+         kind == AUTORUN_BOX64 ? "Box64" : kind == AUTORUN_FEX ? "FEX" : kind == AUTORUN_NONE ? "no runtime NRO" : "unknown kind");
+    addf(&t, "Windows files for 32-bit games: %s\n", autorun_ready(root, 32, AUTORUN_BOX64, 1, why, sizeof(why)) ? "all there" : why);
+    addf(&t, "Windows files for 64-bit games: %s\n", autorun_ready(root, 64, AUTORUN_BOX64, 1, why, sizeof(why)) ? "all there" : why);
+    addf(&t, "Components setup still to run: %s\n", autorun_components_pending(root) ? "yes" : "no");
+    if (!statvfs("sdmc:/", &vf)) addf(&t, "Free on the SD card: %llu MB\n", (unsigned long long)vf.f_bavail * vf.f_frsize >> 20);
+    snprintf(p, sizeof(p), "%s/run-next.txt", root);
+    add_file(&t, "Autorun's queue", p, 4096);
+    snprintf(p, sizeof(p), "%s/target.txt", root);
+    add_file(&t, "Autorun's last choice", p, 4096);
+    snprintf(p, sizeof(p), "%s/config/settings.json", root);
+    add_file(&t, "Autorun's settings", p, 16384);
+    snprintf(p, sizeof(p), "%s/last-played.txt", folder);
+    add_file(&t, "Last hand-over from SteamNX", p, 4096);
+    if (played) {
+        char dir[600];
+        const char *slash = strrchr(exe, '/');
+        static const char *const suffix[] = {".wine-nx.txt", ".box64.txt", ".args.txt", ".keys.txt"};
+        size_t k;
+        for (k = 0; k < sizeof(suffix) / sizeof(suffix[0]); ++k) {
+            side(p, sizeof(p), exe, suffix[k]);
+            if (p[0]) add_file(&t, "Beside the game", p, 8192);
+        }
+        if (slash && (size_t)(slash - exe) < sizeof(dir)) {
+            memcpy(dir, exe, (size_t)(slash - exe));
+            dir[slash - exe] = 0;
+            snprintf(p, sizeof(p), "%s/dxvk.conf", dir);
+            add_file(&t, "Beside the game", p, 8192);
+            addf(&t, "The game's folder, %s:\n", dir);
+            add_listing(&t, dir, 0, &left);
+        }
+    }
+    *size = t.n;
+    return t.p;
+}
+
 static int snapshot(const char *folder, const char *crash_dir, const char *autorun_dir)
 {
-    char p[600], head[1024], exe[512], base[128] = "", glog[600] = "";
+    char p[600], head[1024], exe[512], base[128] = "", glog[600] = "", root[600] = "";
     struct found logs[24];
     long long was_mtime, was_size;
+    time_t played_at = 0;
     size_t i, total = 0;
     int n, k, played;
     char *body;
     size_t body_n;
-    static const char *const title[F_COUNT] = {"", "", "SteamNX log, this run (log.txt)", "SteamNX log, the run before (log-previous.txt)",
+    struct stat pst;
+    static const char *const title[F_COUNT] = {"", "", "What is on the card (setup.txt)", "SteamNX log, this run (log.txt)",
+                                               "SteamNX log, the run before (log-previous.txt)",
                                                "The last game's own log, from Autorun (game-log.txt)",
-                                               "Autorun's newest log from another program (other-program-log.txt)",
-                                               "Autorun's own log, its last run (autorun-log.txt)", "Crash report (crash-report.txt)"};
+                                               "Autorun's other program logs (other-program-logs.txt)",
+                                               "Autorun's own log, its last run (autorun-log.txt)", "Crash reports (crash-report.txt)"};
     S.view.crash_from = 0;
     snprintf(p, sizeof(p), "%s/log.txt", folder);
     S.file[F_LOG] = load(p, &S.size[F_LOG]);
     snprintf(p, sizeof(p), "%s/log-previous.txt", folder);
     S.file[F_PREVIOUS] = load(p, &S.size[F_PREVIOUS]);
+    if (autorun_dir) {
+        const char *slash = strrchr(autorun_dir, '/');
+        if (slash && (size_t)(slash - autorun_dir) < sizeof(root)) { memcpy(root, autorun_dir, (size_t)(slash - autorun_dir)); root[slash - autorun_dir] = 0; }
+    }
 
     /* The game's own log: Autorun opens it as the game is about to start, so
      * none, or the same one as before Play, means the game never started. */
     played = read_played(folder, exe, sizeof(exe), &was_mtime, &was_size);
+    snprintf(p, sizeof(p), "%s/last-played.txt", folder);
+    if (played && !stat(p, &pst)) played_at = pst.st_mtime;
+    if (root[0]) S.file[F_SETUP] = setup_part(folder, root, exe, played, &S.size[F_SETUP]);
     if (!played)
         S.file[F_GAME] = with_head("No game has been started from SteamNX yet.\n", NULL, 0, &S.size[F_GAME]);
     else if (!autorun_dir || !game_log(autorun_dir, exe, glog, sizeof(glog), base, sizeof(base))) {
@@ -295,53 +409,65 @@ static int snapshot(const char *folder, const char *crash_dir, const char *autor
         if (body) S.file[F_AUTORUN] = with_head("autorun_runtime.log, Autorun's last run (end of it). After a game ends, Autorun "
                                                 "opens its menu again and this log is that menu's.\n\n", body, body_n, &S.size[F_AUTORUN]);
     }
-    /* the newest program log that isn't the game's, such as Autorun's components setup run first */
+    /* every other program log written since the last Play (such as the components
+     * setup run first), or else the newest one; 256 KB of the end of each */
     n = autorun_dir ? list_logs(autorun_dir, "autorun_runtime.log", logs, 24) : 0;
-    for (k = 0; k < n; ++k)
-        if (!glog[0] || strcmp(logs[k].path, glog)) {
-            snprintf(head, sizeof(head), "%s, the newest log of another program Autorun ran (end of it)\n\n", strrchr(logs[k].path, '/') + 1);
-            body = load_part(logs[k].path, &body_n, 1);
-            S.file[F_PROGRAM] = with_head(head, body, body_n, &S.size[F_PROGRAM]);
-            break;
+    {
+        struct text t = {malloc(6 * 256 * 1024 + 4096), 0, 6 * 256 * 1024 + 4096};
+        int sent = 0;
+        if (t.p) t.p[0] = 0;
+        for (k = 0; k < n && sent < 6; ++k) {
+            if (glog[0] && !strcmp(logs[k].path, glog)) continue;
+            if (sent && (!played_at || logs[k].mtime < played_at)) break;
+            body = load_cap(logs[k].path, &body_n, 1, 256 * 1024);
+            addf(&t, "%s----- %s%s (end of it)\n%.*s", sent ? "\n" : "", strrchr(logs[k].path, '/') + 1,
+                 played_at && logs[k].mtime >= played_at ? ", written since the last Play" : ", the newest, from before the last Play",
+                 (int)body_n, body ? body : "");
+            free(body);
+            ++sent;
         }
+        if (t.p && sent) { S.file[F_PROGRAM] = t.p; S.size[F_PROGRAM] = t.n; }
+        else free(t.p);
+    }
 
-    /* A crash report from SteamNX or Autorun; other apps' (Tinfoil...) are named, not sent */
+    /* Crash reports: every one since the last Play, from any app, named; else
+     * the newest from SteamNX or Autorun. Older ones from other apps are named, not sent. */
     n = crash_dir ? list_logs(crash_dir, NULL, logs, 24) : 0;
     {
+        struct text t = {malloc(3 * FILE_MAX + 8192), 0, 3 * FILE_MAX + 8192};
         char others[256] = "", module[64];
         size_t on = 0;
-        for (k = 0; k < n && !S.file[F_CRASH]; ++k) {
-            int owner;
+        int sent = 0, ours = 0;
+        if (t.p) t.p[0] = 0;
+        for (k = 0; k < n && sent < 3 && !ours; ++k) {
+            int owner, since = played_at && logs[k].mtime >= played_at;
             body = load(logs[k].path, &body_n);
             if (!body) continue;
             logshare_crash_module(body, body_n, module, sizeof(module));
             owner = logshare_crash_owner(module);
-            if (owner) {
-                snprintf(head, sizeof(head), "From: %s (%s)\nFile: %s\n%s%s%s\n", owner == 1 ? "SteamNX" : "Autorun, the program that runs the games",
-                         module, strrchr(logs[k].path, '/') + 1, others[0] ? "Newer reports on the card are from other apps, so they are left out: " : "",
-                         others, others[0] ? "\n" : "");
-                S.file[F_CRASH] = with_head(head, body, body_n, &S.size[F_CRASH]);
-                S.view.crash_from = owner;
-            } else {
-                free(body);
-                if (on < sizeof(others) - 70 && !strstr(others, module[0] ? module : "an unnamed app")) {
-                    int w = snprintf(others + on, sizeof(others) - on, "%s%s", on ? ", " : "", module[0] ? module : "an unnamed app");
-                    if (w > 0) on += (size_t)w;
-                }
+            if (owner || since) {
+                addf(&t, "%s----- %s\nFrom: %s (%s)%s\n%.*s", sent ? "\n" : "", strrchr(logs[k].path, '/') + 1,
+                     owner == 1 ? "SteamNX" : owner == 2 ? "Autorun, the program that runs the games" : "another app",
+                     module[0] ? module : "no module name", since ? ", written since the last Play" : "", (int)body_n, body);
+                if (owner && !S.view.crash_from) S.view.crash_from = owner;
+                if (owner) ours = 1;
+                ++sent;
+            } else if (on < sizeof(others) - 70 && !strstr(others, module[0] ? module : "an unnamed app")) {
+                int w = snprintf(others + on, sizeof(others) - on, "%s%s", on ? ", " : "", module[0] ? module : "an unnamed app");
+                if (w > 0) on += (size_t)w;
             }
+            free(body);
         }
-        if (!S.file[F_CRASH] && others[0]) {
-            snprintf(head, sizeof(head), "No crash report from SteamNX or Autorun. The newest ones on the card are from other apps (%s), so they are left out.\n", others);
-            S.file[F_CRASH] = with_head(head, NULL, 0, &S.size[F_CRASH]);
-            S.view.crash_from = 0;
-        }
+        if (t.p && others[0]) addf(&t, "\nOlder crash reports on the card from other apps, left out: %s\n", others);
+        if (t.p && t.n) { S.file[F_CRASH] = t.p; S.size[F_CRASH] = t.n; }
+        else free(t.p);
     }
     S.view.has_crash_report = S.view.crash_from > 0;
 
-    for (i = F_LOG; i < F_COUNT; ++i) total += S.size[i] + 200;
+    for (i = F_SETUP; i < F_COUNT; ++i) total += S.size[i] + 200;
     if (!(S.file[F_ALL] = malloc(total + 200))) return 0;
     S.size[F_ALL] = (size_t)snprintf(S.file[F_ALL], 200, "SteamNX %s logs\n", STEAMNX_VERSION);
-    for (i = F_LOG; i < F_COUNT; ++i) {
+    for (i = F_SETUP; i < F_COUNT; ++i) {
         int w = snprintf(S.file[F_ALL] + S.size[F_ALL], 200, "\n===== %s =====\n", title[i]);
         S.size[F_ALL] += (size_t)w;
         if (S.file[i]) { memcpy(S.file[F_ALL] + S.size[F_ALL], S.file[i], S.size[i]); S.size[F_ALL] += S.size[i]; }

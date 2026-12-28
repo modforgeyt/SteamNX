@@ -186,9 +186,10 @@ tried with a game on a real Switch yet: if a game gets worse or breaks, pick
   Both work for Vulkan and DXVK games only.
 - Which settings work depends on the Autorun on the card. Autorun's released
   test build runs games with **Box64** and starts them in Wine Direct3D unless
-  `d3d=dxvk` is set; there each preset writes Box64's own options in
-  `<name>.box64.txt` (and SteamNX writes them before Play if you picked the
-  preset earlier). Newer builds run games with **FEX**, where the presets set
+  `d3d=dxvk` is set. There **Fast** (set on a game's first Play) keeps
+  Autorun's own Box64 settings; Fastest, Compatible and Low memory write
+  Box64's options in `<name>.box64.txt` (and SteamNX brings that file in line
+  before Play if you picked the preset earlier). Newer builds run games with **FEX**, where the presets set
   FEX options. SteamNX reads which one you have from Autorun's runtime.
 - More speed is in Autorun itself: newer builds' **Quick setup** offers the
   Horizon-OC overclock. SteamNX doesn't change clock speeds.
@@ -216,13 +217,17 @@ turning off), the next start opens **SteamNX closed unexpectedly** before
 signing in. **Crash logs** is also on the sign-in screen and in the side menu.
 
 - On a phone or computer on the same Wi-Fi, scan the code or open the address
-  it shows, and download `steamnx-logs.txt`: SteamNX's last two logs, the
-  last game's own Autorun log, Autorun's own log, the newest log of another
-  program Autorun ran, and a crash report, in one file. They are also there
-  one by one.
-- The crash report is the newest one from SteamNX or Autorun in
-  `sdmc:/atmosphere/crash_reports/`, and says which of the two it is from.
-  Newer reports from other apps (Tinfoil, for example) are named, not sent.
+  it shows, and download `steamnx-logs.txt`: what is on the card for the last
+  game (`setup.txt`), SteamNX's last two logs, the last game's own Autorun
+  log, Autorun's other logs since the last Play, Autorun's own log and the
+  crash reports since the last Play, in one file. They are also there one by
+  one.
+- `setup.txt` names the Autorun build and whether its Windows files are
+  there, and shows the game's folder and the files beside the game
+  (`.wine-nx.txt`, `.box64.txt`, `.args.txt`).
+- Crash reports since the last Play are sent from any app, each named;
+  otherwise the newest from SteamNX or Autorun. Older reports from other apps
+  (Tinfoil, for example) are named, not sent.
 - Memory dumps from the crash report and anything that looks like a sign-in
   token are left out. Nothing is uploaded anywhere.
 - The address has a random part made each time the screen opens, so only
@@ -236,8 +241,9 @@ signing in. **Crash logs** is also on the sign-in screen and in the side menu.
   the SD card and how many frames it drew.
 - `autorun-log.txt` is `autorun_runtime.log`, Autorun's last run. After a game
   ends, Autorun opens its menu again, and this log is then the menu's.
-- `other-program-log.txt` is the newest other program log, such as Autorun's
-  Windows components setup, which runs once before the first game.
+- `other-program-logs.txt` holds every other program log Autorun wrote since
+  the last Play, such as its Windows components setup, which runs once before
+  the first game (or the newest one if none).
 - SteamNX's own log times each step from Play to the hand-over to Autorun
   (`launch:` lines) and names the Autorun build on the card.
 - **Continue to sign-in** (or B) closes it, then signs in as usual.
