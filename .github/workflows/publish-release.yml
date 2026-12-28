@@ -1,0 +1,81 @@
+# Builds SteamNX from this commit and publishes it as a GitHub release.
+# It runs only when started by hand (Actions > Publish SteamNX release > Run
+# workflow), and stops unless the build is exactly the NRO named in
+# .github/steamnx-release.txt, or if that version's tag or release exists.
+name: Publish SteamNX release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      # devkitpro/devkita64, the same image the releases are checked with
+      IMAGE: devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out this commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read the version
+        id: v
+        run: |
+          set -eu
+          version=$(sed -n 's/^version=\([0-9][0-9.]*\)$/\1/p' .github/steamnx-release.txt)
+          sha=$(sed -n 's/^nro_sha256=\([0-9a-f]\{64\}\)$/\1/p' .github/steamnx-release.txt)
+          if [ -z "$version" ] || [ -z "$sha" ]; then echo "::error::.github/steamnx-release.txt needs version= and nro_sha256= lines"; exit 1; fi
+          if ! grep -qx "APP_VERSION := $version" Makefile; then echo "::error::The Makefile is not at version $version"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if v${{ steps.v.outputs.version }} exists
+        run: |
+          set -eu
+          tag="v${{ steps.v.outputs.version }}"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" > /dev/null 2>&1; then echo "::error::Tag ${tag} already exists"; exit 1; fi
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then echo "::error::Release ${tag} already exists"; exit 1; fi
+
+      - name: Build
+        run: |
+          set -eu
+          docker run --rm -v "$PWD:/src" -w /src "$IMAGE" sh -c "make -j4"
+
+      - name: Check the NRO is the expected one
+        run: |
+          set -eu
+          got=$(sha256sum SteamNX.nro | cut -d' ' -f1)
+          echo "Built SteamNX.nro: $got"
+          if [ "$got" != "${{ steps.v.outputs.sha }}" ]; then echo "::error::SteamNX.nro is $got, expected ${{ steps.v.outputs.sha }}. Nothing was published."; exit 1; fi
+
+      - name: Make the zip
+        run: |
+          set -eu
+          python3 -I - "SteamNX-${{ steps.v.outputs.version }}.zip" <<'PY'
+          import sys, zipfile
+          info = zipfile.ZipInfo("switch/SteamNX/SteamNX.nro", (2026, 1, 1, 0, 0, 0))
+          info.compress_type = zipfile.ZIP_DEFLATED
+          info.external_attr = 0o644 << 16
+          with zipfile.ZipFile(sys.argv[1], "w") as z, open("SteamNX.nro", "rb") as f:
+              z.writestr(info, f.read())
+          PY
+          unzip -p "SteamNX-${{ steps.v.outputs.version }}.zip" switch/SteamNX/SteamNX.nro | sha256sum | grep -q "^${{ steps.v.outputs.sha }} "
+          sha256sum SteamNX.nro "SteamNX-${{ steps.v.outputs.version }}.zip"
+
+      - name: Publish
+        run: |
+          set -eu
+          v="${{ steps.v.outputs.version }}"
+          gh release create "v${v}" SteamNX.nro "SteamNX-${v}.zip" \
+            --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "SteamNX ${v}" --notes-file .github/release-notes.md --latest
