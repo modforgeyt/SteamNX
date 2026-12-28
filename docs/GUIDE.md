@@ -8,7 +8,8 @@ games through Autorun (formerly Wine-NX).
 ## What you need
 
 - Wi-Fi, and free space on the SD card for Autorun (the Autorun screen
-  shows its download size; Quick setup adds about 200 MB of DLLs) and the games.
+  shows its download size; on newer Autorun builds, Quick setup adds about
+  200 MB of DLLs) and the games.
 
 ## Install
 
@@ -20,14 +21,14 @@ games through Autorun (formerly Wine-NX).
    https://github.com/autorunhq/autorun/releases, checks it, and installs it
    to `sdmc:/switch/wine/`. Don't turn the Switch off while it says
    Installing.
-4. Once, after that first install: open **Autorun** from the Homebrew Menu
-   and run its **Quick setup**. This app can't do these parts for you:
-   - it adds Autorun to the HOME menu, so games get full memory;
-   - it downloads the Windows DLLs games need (about 200 MB, from
-     autorun-horizon-dlls);
-   - it offers the boot changes a few games need (a Mesosphere build that
-     allows low memory addresses). Those are system boot files, so they are
-     left to Autorun to ask you about.
+4. Once, after that first install: open **Autorun** from the Homebrew Menu.
+   On Autorun's released test build, use **Make an Autorun forwarder** in its
+   settings, so Autorun is on the HOME menu and games get full memory; its
+   Windows files come with the install. Newer Autorun builds have a **Quick
+   setup** instead, which also downloads the Windows DLLs (about 200 MB) and
+   offers boot changes a few games need. This app doesn't do these for you.
+   Before each Play, SteamNX checks that Autorun's main Windows files are on
+   the card and tells you if they aren't.
 
 Later, **X** in the library (or **-** on the sign-in screen) opens the
 Autorun screen. The app checks GitHub for a newer Autorun each time it starts
@@ -183,11 +184,14 @@ tried with a game on a real Switch yet: if a game gets worse or breaks, pick
   (`frame-limit=30`) gives steadier frame times in heavy games, and **FSR
   upscaling** (`upscaling=fsr`) sharpens a game you set to a lower resolution.
   Both work for Vulkan and DXVK games only.
-- Earlier versions of SteamNX wrote Box64 settings only, which do nothing now
-  that Autorun runs games with FEX. Those files are removed when you pick a
-  preset.
-- More speed is in Autorun itself: run its **Quick setup** for the Horizon-OC
-  overclock. SteamNX doesn't change clock speeds.
+- Which settings work depends on the Autorun on the card. Autorun's released
+  test build runs games with **Box64** and starts them in Wine Direct3D unless
+  `d3d=dxvk` is set; there each preset writes Box64's own options in
+  `<name>.box64.txt` (and SteamNX writes them before Play if you picked the
+  preset earlier). Newer builds run games with **FEX**, where the presets set
+  FEX options. SteamNX reads which one you have from Autorun's runtime.
+- More speed is in Autorun itself: newer builds' **Quick setup** offers the
+  Horizon-OC overclock. SteamNX doesn't change clock speeds.
 
 ## Updates
 
@@ -212,19 +216,30 @@ turning off), the next start opens **SteamNX closed unexpectedly** before
 signing in. **Crash logs** is also on the sign-in screen and in the side menu.
 
 - On a phone or computer on the same Wi-Fi, scan the code or open the address
-  it shows, and download `steamnx-logs.txt`: the last two logs and the newest
-  file from `sdmc:/atmosphere/crash_reports/` in one file. They are also there
+  it shows, and download `steamnx-logs.txt`: SteamNX's last two logs, the
+  last game's own Autorun log, Autorun's own log, the newest log of another
+  program Autorun ran, and a crash report, in one file. They are also there
   one by one.
+- The crash report is the newest one from SteamNX or Autorun in
+  `sdmc:/atmosphere/crash_reports/`, and says which of the two it is from.
+  Newer reports from other apps (Tinfoil, for example) are named, not sent.
 - Memory dumps from the crash report and anything that looks like a sign-in
   token are left out. Nothing is uploaded anywhere.
 - The address has a random part made each time the screen opens, so only
   someone who sees the screen can use it. It works only while the screen is
   open, answers only for those few files, and stops after 64 wrong addresses.
-- `autorun-log.txt` is the end of Autorun's newest log: how the game's last
-  start went. Its `[PROGRESS]` lines, every 10 seconds, show how long the
-  game spent reading the SD card and how many frames it drew, which shows
-  where a slow game spends its time. SteamNX's own log times each step from
-  Play to the hand-over to Autorun (`launch:` lines).
+- `game-log.txt` is the end of the last game's own log from Autorun
+  (`switch/wine/logs/<name>.log`, for example `quake3.log`). Autorun writes
+  it just before the game starts, so when there is none, or it didn't change
+  at the last Play, the file says that the game never got that far. Its
+  `[PROGRESS]` lines, every 10 seconds, show how long the game spent reading
+  the SD card and how many frames it drew.
+- `autorun-log.txt` is `autorun_runtime.log`, Autorun's last run. After a game
+  ends, Autorun opens its menu again, and this log is then the menu's.
+- `other-program-log.txt` is the newest other program log, such as Autorun's
+  Windows components setup, which runs once before the first game.
+- SteamNX's own log times each step from Play to the hand-over to Autorun
+  (`launch:` lines) and names the Autorun build on the card.
 - **Continue to sign-in** (or B) closes it, then signs in as usual.
 
 ## First test: Quake III Arena (AppID 2200)

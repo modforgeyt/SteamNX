@@ -6,7 +6,7 @@ Download your own Steam games on a modded Nintendo Switch and play them through 
 
 1. Copy `SteamNX.nro` from the [latest release](https://github.com/modforgeyt/SteamNX/releases/latest) to `sdmc:/switch/SteamNX/`.
 2. Open the Homebrew Menu by holding **R** while starting a game, then start SteamNX.
-3. Choose **Install Autorun**, then open Autorun once and run its **Quick setup**.
+3. Choose **Install Autorun**, then open Autorun once. In its settings, use **Make an Autorun forwarder** (or **Quick setup** on newer Autorun builds).
 4. Scan the QR code with the Steam app on your phone.
 
 ## Features

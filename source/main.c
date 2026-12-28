@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "autorun_setup.h"
+#include "autorun_env.h"
 #include "pe_scan.h"
 #include "perf.h"
 #include "logshare.h"
@@ -323,6 +324,38 @@ static void find_exes(const char *dir, int depth)
     closedir(d);
 }
 
+/* Which Autorun is on the card (autorun_env.h); the speed presets follow it. */
+static char autorun_name[64];
+static int autorun_kind_get(void)
+{
+    int kind = autorun_build(RUNTIME, "sdmc:/switch/SteamNX/autorun-build.txt", autorun_name, sizeof(autorun_name));
+    perf_set_box64_only(kind == AUTORUN_BOX64);
+    return kind;
+}
+
+/* For the Crash logs screen: which game went to Autorun, and how its own log
+ * looked just before, so a log the start never touched is told apart. */
+static void note_played(const char *exe)
+{
+    static const char *const tails[] = {"", "_verbose", "_profiler", "_verbose_profiler"};
+    char base[128], p[600];
+    long long mtime = -1, size = -1;
+    struct stat st;
+    size_t i;
+    FILE *f;
+    if (autorun_log_name(exe, base, sizeof(base)))
+        for (i = 0; i < sizeof(tails) / sizeof(tails[0]); ++i)
+            if ((size_t)snprintf(p, sizeof(p), ROOT "/logs/%s%s.log", base, tails[i]) < sizeof(p) && !stat(p, &st) &&
+                S_ISREG(st.st_mode) && (long long)st.st_mtime > mtime) {
+                mtime = (long long)st.st_mtime;
+                size = (long long)st.st_size;
+            }
+    if ((f = fopen("sdmc:/switch/SteamNX/last-played.txt", "w"))) {
+        fprintf(f, "exe=%s\nlog-mtime=%lld\nlog-size=%lld\n", exe, mtime, size);
+        fclose(f);
+    }
+}
+
 /* Hands the game to Autorun. Returns 1 when this app should now exit. */
 static int launch(const char *exe, char *why, size_t whylen)
 {
@@ -344,6 +377,7 @@ static int launch(const char *exe, char *why, size_t whylen)
         snprintf(why, whylen, "Couldn't hand the game to Autorun.");
         return 0;
     }
+    note_played(exe);
     return 1;
 }
 
@@ -1865,13 +1899,13 @@ int main(int argc, char **argv)
                 int y = 182;
                 y += text_wrap(f_small, 140, y, C_DIM, 560, "%s",
                                crashed && !root_set ? "The last time, SteamNX stopped without closing normally. You can send its logs to your phone or computer before signing in."
-                                       : "Send SteamNX's logs and the newest crash report to your phone or computer.") + 16;
+                                       : "Send SteamNX's and Autorun's logs, and a crash report if there is one, to your phone or computer.") + 16;
                 if (lgv.running) {
                     y += text_wrap(f_small, 140, y, C_TEXT, 560, "On a phone or computer on the same Wi-Fi, scan the code or open this address:") + 8;
                     text(f_bold, 140, y, C_ACCENT, AL_LEFT, 560, "%s", lgv.url);
                     y += 44;
-                    y += text_wrap(f_tiny, 140, y, C_FAINT, 560, "steamnx-logs.txt has SteamNX's last two logs%s in one file. Memory dumps and anything that looks like a sign-in token are left out. Only this address works, and only while this screen is open.",
-                                   lgv.has_crash_report ? " and the newest crash report" : "") + 10;
+                    y += text_wrap(f_tiny, 140, y, C_FAINT, 560, "steamnx-logs.txt has SteamNX's last two logs, the last game's own log from Autorun, Autorun's own log%s in one file. Memory dumps and anything that looks like a sign-in token are left out. Only this address works, and only while this screen is open.",
+                                   lgv.crash_from == 1 ? " and SteamNX's newest crash report" : lgv.crash_from == 2 ? " and Autorun's newest crash report" : "") + 10;
                     if (lgv.served) text(f_small, 140, y, C_GOOD, AL_LEFT, 560, "Sent %u file%s", lgv.served, lgv.served == 1 ? "" : "s");
                 } else {
                     const char *why = lgv.error == 1 ? "Connect the Switch to Wi-Fi to send the logs. SteamNX looks again every few seconds."
@@ -2072,16 +2106,24 @@ int main(int argc, char **argv)
                 if (ar.job == AUTORUN_IDLE) {
                     char gdir[512] = "";
                     struct reqs_view rq;
-                    int big, got;
+                    int big, got, kind = autorun_kind_get(), machine = pe_machine(launch_exe);
+                    steplog("launch: Autorun build %s (%s)", autorun_name[0] ? autorun_name : "unknown",
+                                 kind == AUTORUN_BOX64 ? "Box64" : kind == AUTORUN_FEX ? "FEX" : kind == AUTORUN_NONE ? "not installed" : "unknown kind");
                     reqs_get(play_app, &rq);
                     steam_storage_directory(ROOT, play_app, gdir);
                     big = installed_size(gdir) >= 8ull << 30 || rq.ram_mb > 4096;
                     if ((got = perf_auto(launch_exe, big)))
                         steplog("perf: %s preset set for app %u", got == 2 ? "Low (big game)" : "Fast", (unsigned)play_app);
                     if (got == 2) snprintf(l_note, sizeof(l_note), "Big game: SteamNX set low settings to help it run. You can change them in Properties, Performance.");
+                    if (perf_sync_box64(launch_exe)) steplog("perf: Box64 options written for app %u", (unsigned)play_app);
+                    /* what would send the game straight to Autorun's menu */
+                    if (kind != AUTORUN_NONE && !autorun_ready(ROOT, machine == 64 ? 64 : 32, kind, perf_uses_box64(launch_exe), why, sizeof(why)))
+                        steplog("launch: Autorun not ready");
+                    else if (autorun_components_pending(ROOT) && !l_note[0])
+                        snprintf(l_note, sizeof(l_note), "Autorun sets up its Windows components once first, then starts the game by itself.");
                 }
                 if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
-                else if (launch(launch_exe, why, sizeof(why))) {
+                else if (!why[0] && launch(launch_exe, why, sizeof(why))) {
                     steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
                     recent_add(play_app);
                     steplog("launch: checks done after %u ms, closing SteamNX", (unsigned)(now - l_t0));
@@ -2382,6 +2424,15 @@ int main(int argc, char **argv)
         } else if (screen == S_AUTORUN) {
             /* Install or update Autorun, the Windows game runner. */
             enum { AR_INSTALL = 1, AR_CHECK = 2, AR_CANCEL = 3 };
+            /* Autorun's main Windows files, looked at every two seconds, not every frame */
+            static char ar_files_why[300];
+            static int ar_files_missing;
+            static Uint32 ar_files_at;
+            if (!ar_files_at || (Sint32)(now - ar_files_at) >= 2000) {
+                ar_files_missing = ar.present && !ar.recovery && ar.job == AUTORUN_IDLE &&
+                                   !autorun_ready(ROOT, 32, AUTORUN_BOX64, 1, ar_files_why, sizeof(ar_files_why));
+                ar_files_at = now | 1;
+            }
             int acts[2], nact = 0, x = 180, y, k, busy = ar.job != AUTORUN_IDLE;
             char a[32], b[32], label[96];
             const char *head;
@@ -2423,15 +2474,22 @@ int main(int argc, char **argv)
                 y += 74;
             }
             if (ar.error[0]) y += text_wrap(f_small, x, y, C_BAD, 920, "%s", ar.error) + 10;
+            if (!busy && ar.present && !ar.recovery && ar_files_missing) {
+                y += 4;
+                note(x, &y, C_WARN, 920, ar_files_why);
+            }
             if (!busy && ar.present && !ar.recovery) {
                 y += 4;
+                /* Quick setup is in Autorun's newer builds (with FEX), not in its released test build */
                 note(x, &y, ar.installed_now ? C_WARN : C_DIM, 920,
-                     "Once, after the first install: open Autorun from the Homebrew Menu and run its Quick setup. It adds Autorun to the HOME menu so games get full memory, downloads the Windows DLLs games need, and offers the boot changes a few games need. This app doesn't do those for you.");
+                     autorun_kind_get() == AUTORUN_FEX
+                         ? "Once, after the first install: open Autorun from the Homebrew Menu and run its Quick setup. It adds Autorun to the HOME menu so games get full memory, downloads the Windows DLLs games need, and offers the boot changes a few games need. This app doesn't do those for you."
+                         : "Once, after the first install: open Autorun from the Homebrew Menu, and in its settings use Make an Autorun forwarder, so Autorun is on the HOME menu and games get full memory. Its Windows files come with this install. This app doesn't make the forwarder for you.");
             }
             /* actions */
             if (busy) { if (ar.job != AUTORUN_CHECKING && !ar.committing) acts[nact++] = AR_CANCEL; }
             else if (!ar.recovery) {
-                if (!ar.present || ar.update || !ar.checked) acts[nact++] = AR_INSTALL;
+                if (!ar.present || ar.update || !ar.checked || ar_files_missing) acts[nact++] = AR_INSTALL;
                 acts[nact++] = AR_CHECK;
             }
             if (ar_sel >= nact) ar_sel = nact ? nact - 1 : 0;
@@ -2439,6 +2497,7 @@ int main(int argc, char **argv)
                 if (acts[k] == AR_INSTALL) {
                     if (!ar.present) snprintf(label, sizeof(label), "Install Autorun");
                     else if (ar.update) snprintf(label, sizeof(label), "Update to %s", ar.latest);
+                    else if (ar_files_missing) snprintf(label, sizeof(label), "Install again");
                     else snprintf(label, sizeof(label), "Install the newest");
                 } else snprintf(label, sizeof(label), "%s", acts[k] == AR_CHECK ? "Check again" : "Cancel");
                 x += focus_pill(H_AR + k, x, 498, label, k == ar_sel, acts[k] == AR_INSTALL) + 20;
@@ -2793,6 +2852,7 @@ int main(int argc, char **argv)
                 char why[200] = "";
                 int dxvk_ok, cx = x0 + 420, focus, row;
                 if (!perf_loaded) {
+                    autorun_kind_get();
                     perf_read(exe, &perf);
                     perf_arch = pe_machine(exe);
                     perf_loaded = 1;
@@ -2816,7 +2876,7 @@ int main(int argc, char **argv)
                     focus = (int)perf_sel;
                     if (focus < PERF_COUNT) about = perf_about(focus);
                     else if (focus == PR_DXVK) about = dxvk_ok ? "Autorun's default: Direct3D 9 to 11 through Vulkan. Usually the fastest for 3D games."
-                                                              : "Autorun's DXVK files aren't on the SD card. Update Autorun's Windows DLLs first.";
+                                                              : "Autorun's DXVK files aren't on the SD card. Get DXVK in Autorun's own settings first.";
                     else if (focus == PR_WINE) about = "Wine's own Direct3D over OpenGL. Try it if a game draws wrong or won't start with DXVK.";
                     else if (focus == PR_CAP30) about = "Steadier frame times in heavy games: 30 steady fps feels smoother than 25 to 40. Vulkan and DXVK games only.";
                     else about = "Set the game to a lower resolution and FSR 1.0 sharpens it up to the screen. Vulkan and DXVK games only.";
@@ -2827,7 +2887,7 @@ int main(int argc, char **argv)
                     text_wrap(f_tiny, x0, 594, C_WARN, 820, "This game's speed settings were changed in Autorun's own menu. Picking a preset here replaces them.");
                 else if (perf.preset == -2)
                     text_wrap(f_tiny, x0, 594, C_WARN, 820, "This game's settings file couldn't be read.");
-                text_wrap(f_tiny, x0, 618, C_FAINT, 820, "Untested on a real Switch. Used the next time the game starts. Saved in Autorun's own file beside the program, <name>.wine-nx.txt.");
+                text_wrap(f_tiny, x0, 618, C_FAINT, 820, "Untested on a real Switch. Used the next time the game starts. Saved in Autorun's own files beside the program (<name>.wine-nx.txt, and <name>.box64.txt on Box64 builds).");
                 {
                     static const char *const h[] = {"B", "Back", "A", "Use"};
                     hint_bar(h, 2);
@@ -2851,7 +2911,7 @@ int main(int argc, char **argv)
                             snprintf(why, sizeof(why), "%s is set. It's used the next time the game starts.", perf_name((int)perf_sel));
                     } else if (perf_sel == PR_DXVK || perf_sel == PR_WINE) {
                         int on = perf_sel == PR_DXVK;
-                        if (on && !dxvk_ok) snprintf(why, sizeof(why), "DXVK isn't installed. Update Autorun's Windows DLLs first.");
+                        if (on && !dxvk_ok) snprintf(why, sizeof(why), "DXVK isn't installed. Get DXVK in Autorun's own settings first.");
                         /* a game set to DXVK + VKD3D (Direct3D 12) stays so */
                         else if (!perf_set_d3d(exe, on ? (perf.d3d == PERF_D3D_DXVK_VKD3D ? PERF_D3D_DXVK_VKD3D : PERF_D3D_DXVK) : PERF_D3D_WINE))
                             snprintf(why, sizeof(why), "Couldn't save the graphics choice.");

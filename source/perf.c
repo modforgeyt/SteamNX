@@ -57,8 +57,31 @@ static const char *const box64_ours[] = {
     "BOX64_DYNAREC_PURGE=1\n",
 };
 
+/* What each preset puts in <name>.box64.txt on an Autorun that runs games
+ * through Box64 (its released test build), which reads none of the FEX keys:
+ * NULL writes no file. Every one is also in box64_ours, so it is known later. */
+static const char *const box64_for[PERF_COUNT] = {
+    NULL,                                     /* Autorun default */
+    box64_lines,                              /* Fast: bigger blocks */
+    "BOX64_DYNAREC_BIGBLOCK=3\nBOX64_DYNAREC_FORWARD=1024\nBOX64_DYNAREC_SAFEFLAGS=0\nBOX64_DYNAREC_WEAKBARRIER=2\nBOX64_DYNAREC_X87DOUBLE=1\n", /* Fastest */
+    "BOX64_DYNAREC_BIGBLOCK=1\nBOX64_DYNAREC_STRONGMEM=1\nBOX64_DYNAREC_SAFEFLAGS=2\nBOX64_DYNAREC_FASTNAN=0\nBOX64_DYNAREC_FASTROUND=0\nBOX64_DYNAREC_CALLRET=0\n", /* Compatible */
+    box64_lines,                              /* Box64 */
+    "BOX64_DYNAREC_PURGE=1\n",               /* Low memory */
+};
+static int box64_only; /* the Autorun on the card runs games through Box64 */
+void perf_set_box64_only(int on) { box64_only = on; }
+
 const char *perf_name(int k) { return k >= 0 && k < PERF_COUNT ? presets[k].name : ""; }
-const char *perf_about(int k) { return k >= 0 && k < PERF_COUNT ? presets[k].about : ""; }
+/* The same presets on a Box64 build, where only Box64's own options change. */
+static const char *const about_box64[PERF_COUNT] = {
+    "Autorun's own settings. Use it if a preset makes the game worse.",
+    "Bigger blocks of translated code in Box64, which this Autorun runs games with. SteamNX sets this the first time you play a game.",
+    "Fast, plus faster flag and x87 math handling in Box64. Can break a few games.",
+    "Slower, but closer to a real PC: strict memory order, safe flags and exact math in Box64. Try it if a game crashes, freezes or draws wrong.",
+    "Bigger blocks of translated code in Box64, the same as Fast on this Autorun.",
+    "Box64 drops translated code it hasn't used for a while. For big games that close or crash after a while.",
+};
+const char *perf_about(int k) { return k >= 0 && k < PERF_COUNT ? box64_only ? about_box64[k] : presets[k].about : ""; }
 
 /* ---- key=value lines, as Autorun reads them ---- */
 
@@ -185,9 +208,11 @@ int perf_read(const char *exe, struct perf_state *s)
     n = load(path, text, sizeof(text));
     if (n == -2) { s->preset = s->d3d = -2; return 0; }
     s->own_box64 = box64_is_ours(bpath) != 1;
-    s->d3d = PERF_D3D_DXVK;
-    if (perf_kv_get(text, "d3d", v, sizeof(v)) || perf_kv_get(text, "d3d9", v, sizeof(v)))
-        s->d3d = !strcasecmp(v, "wine") ? PERF_D3D_WINE : !strcasecmp(v, "dxvk") || !strcasecmp(v, "dxvk+vkd3d") ? PERF_D3D_DXVK_VKD3D : PERF_D3D_DXVK;
+    s->d3d = box64_only ? PERF_D3D_WINE : PERF_D3D_DXVK;
+    if (perf_kv_get(text, "d3d", v, sizeof(v)) || perf_kv_get(text, "d3d9", v, sizeof(v))) {
+        if (box64_only) s->d3d = !strcasecmp(v, "dxvk") ? PERF_D3D_DXVK : PERF_D3D_WINE; /* its launcher_settings_read */
+        else s->d3d = !strcasecmp(v, "wine") ? PERF_D3D_WINE : !strcasecmp(v, "dxvk") || !strcasecmp(v, "dxvk+vkd3d") ? PERF_D3D_DXVK_VKD3D : PERF_D3D_DXVK;
+    }
     s->cap30 = perf_kv_get(text, "frame-limit", v, sizeof(v)) && !strcmp(v, "30");
     s->fsr = perf_kv_get(text, "upscaling", v, sizeof(v)) && !strcasecmp(v, "fsr");
     s->preset = -1;
@@ -207,7 +232,7 @@ int perf_read(const char *exe, struct perf_state *s)
                     if (!strcasecmp(presets[k].keys[j].key, managed[i])) want = presets[k].keys[j].value;
                 if (perf_kv_get(text, managed[i], have, sizeof(have)) ? !want || strcasecmp(have, want) : want != NULL) same = 0;
             }
-            if (k == PERF_BOX64 && s->own_box64) same = 0;
+            if ((k == PERF_BOX64 || (box64_only && box64_for[k])) && s->own_box64) same = 0;
             if (same) s->preset = k;
         }
     } else {
@@ -241,14 +266,14 @@ int perf_set_preset(const char *exe, int k, char *why, size_t whylen)
     if (!perf_kv_set(text, sizeof(text), "steamnx-preset", presets[k].id)) goto full;
     /* Box64's own file: written for the Box64 preset, removed otherwise if
      * SteamNX wrote it; the player's own is kept as .box64.txt.old once. */
-    if (k == PERF_BOX64) {
+    if (k == PERF_BOX64 || (box64_only && box64_for[k])) {
         if (!ours) {
             snprintf(old, sizeof(old), "%s.old", bpath);
             if (!lstat(old, &st)) { if (why) snprintf(why, whylen, "The game has its own Box64 settings and a .old copy already exists. Nothing was changed."); return 0; }
             if (rename(bpath, old)) { if (why) snprintf(why, whylen, "Couldn't keep the game's own Box64 settings. Nothing was changed."); return 0; }
             if (why) snprintf(why, whylen, "Your own Box64 settings were kept beside it as .box64.txt.old.");
         }
-        if (!store(bpath, box64_lines)) { if (why) snprintf(why, whylen, "Couldn't save the Box64 settings."); return 0; }
+        if (!store(bpath, box64_only && box64_for[k] ? box64_for[k] : box64_lines)) { if (why) snprintf(why, whylen, "Couldn't save the Box64 settings."); return 0; }
     } else if (ours == 1 && !lstat(bpath, &st) && remove(bpath)) {
         if (why) snprintf(why, whylen, "Couldn't remove SteamNX's old Box64 settings file.");
         return 0;
@@ -269,6 +294,8 @@ static int set_one(const char *exe, const char *key, const char *value)
 }
 int perf_set_d3d(const char *exe, int d)
 {
+    /* Box64 builds start in Wine's own Direct3D and know only "dxvk" */
+    if (box64_only) return set_one(exe, "d3d", d == PERF_D3D_WINE ? NULL : "dxvk");
     return set_one(exe, "d3d", d == PERF_D3D_WINE ? "wine" : d == PERF_D3D_DXVK_VKD3D ? "dxvk+vkd3d" : NULL);
 }
 int perf_set_cap30(const char *exe, int on) { return set_one(exe, "frame-limit", on ? "30" : NULL); }
@@ -318,4 +345,24 @@ int perf_auto(const char *exe, int big)
         store(args, line);
     }
     return 2;
+}
+
+int perf_uses_box64(const char *exe)
+{
+    char path[640], text[KV_MAX], v[32];
+    if (!side_path(exe, ".wine-nx.txt", path, sizeof(path)) || load(path, text, sizeof(text)) < 0) return 0;
+    return perf_kv_get(text, "cpu", v, sizeof(v)) && !strcasecmp(v, "box64");
+}
+
+int perf_sync_box64(const char *exe)
+{
+    struct perf_state s;
+    char bpath[640], text[4096];
+    const char *want;
+    if (!box64_only || !perf_read(exe, &s) || s.preset < 0 || s.own_box64 ||
+        !side_path(exe, ".box64.txt", bpath, sizeof(bpath))) return 0;
+    want = box64_for[s.preset];
+    if (!want) return 0;
+    if (load(bpath, text, sizeof(text)) >= 0 && !strcmp(text, want)) return 0;
+    return store(bpath, want) ? 1 : 0;
 }

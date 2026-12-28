@@ -34,6 +34,16 @@ int perf_set_fsr(const char *exe, int on);
  * 0 when nothing was changed. */
 int perf_auto(const char *exe, int big);
 
+/* The Autorun on the card runs games through Box64 (autorun_env.h): presets
+ * then also write Box64's own options, which that build reads, and graphics
+ * follow its rules (Wine's Direct3D unless d3d=dxvk). */
+void perf_set_box64_only(int on);
+/* 1 when the game's file asks for Box64 (cpu=box64). */
+int perf_uses_box64(const char *exe);
+/* Before a start on a Box64 build: a preset picked earlier, still as SteamNX
+ * set it, gets the Box64 options it stands for. 1 when the file was written. */
+int perf_sync_box64(const char *exe);
+
 /* For tests: key=value editing with Autorun's rules (keys in any case,
  * spaces around '=' allowed, every other line kept). */
 int perf_kv_get(const char *text, const char *key, char *out, size_t cap);
