@@ -12,7 +12,7 @@ Download your own Steam games on a modded Nintendo Switch and play them through 
 ## Features
 
 - Your Steam library, including Steam Family games
-- Download, update and uninstall games
+- Download, update and uninstall games, in the 32-bit version Autorun can run
 - Steam Cloud saves for games that use Auto-Cloud
 - Speed presets for each game, with low settings set by themselves for big games
 - A loading screen after Play

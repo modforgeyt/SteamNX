@@ -1405,6 +1405,21 @@ int steam_install_run(struct steam_backend *backend, const char *root,
     v.error = INSTALL_CANCELLED;
     goto done;
   }
+  /* A game installed before keeps its version through a verify or update:
+   * the one its marker names, or for a marker from before SteamNX 1.2.7, the
+   * 64-bit one when there is one, as SteamNX chose then. */
+  backend->arch = 0;
+  {
+    char ini[1100], line[128];
+    FILE *rec;
+    snprintf(suffix, sizeof(suffix), "steam/staging/%u/autorun-steam-install.ini", appid);
+    if (path(ini, sizeof(ini), root, suffix) && (rec = fopen(ini, "r"))) {
+      backend->arch = -1;
+      while (fgets(line, sizeof(line), rec))
+        if (!strncmp(line, "arch=", 5)) backend->arch = atoi(line + 5) == 32 ? 32 : atoi(line + 5) == 64 ? 64 : -1;
+      fclose(rec);
+    }
+  }
   if (!steam_backend_app(backend, appid, &app)) {
     v.error = backend->error;
     goto done;
@@ -1702,6 +1717,9 @@ int steam_install_run(struct steam_backend *backend, const char *root,
    * with it once: often named after the application (17410_install.vdf). */
   if (app.installscript[0] && !strchr(app.installscript, '\n') &&
       fprintf(file, "installscript=%s\n", app.installscript) < 0)
+    goto io_error;
+  /* which version was taken, for verify and updates (above) */
+  if (app.arch && fprintf(file, "arch=%d\n", app.arch) < 0)
     goto io_error;
   /* What the files take, for the Storage page: it is not counted again. */
   if (fprintf(file, "size=%llu\n", (unsigned long long)v.total) < 0)

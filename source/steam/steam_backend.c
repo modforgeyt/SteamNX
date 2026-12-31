@@ -118,7 +118,7 @@ int steam_backend_app(struct steam_backend *b, uint32_t id,
           b->error = 3002;
           return 0;
         }
-        if (!kv || !steam_app_parse_language(kv, size, id, b->language[0] ? b->language : "english", out))
+        if (!kv || !steam_app_parse_arch(kv, size, id, b->language[0] ? b->language : "english", b->arch, out))
           return 0;
         b->error = 0;
         return 1;

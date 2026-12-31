@@ -269,6 +269,39 @@ SteamNX reads the game's program before Play, with the same rule Autorun uses:
 - **Wrapped by Steam.** A program whose entry point is in a `.bind` section is
   wrapped by Steam's own copy protection, which starts only with the Steam
   client running. SteamNX says so before Play; it doesn't get around it.
+- **64-bit.** Autorun's WoW64 builds (`nx-wow64-...`, such as test-build-4)
+  start 32-bit Windows programs only. A 64-bit program gets a
+  note before Play instead of closing with no word.
+- **Anti-cheat files.** Easy Anti-Cheat, BattlEye, XIGNCODE3 or GameGuard
+  beside the program: SteamNX says the game will probably refuse to start. It
+  only looks for them; it never changes or removes them.
+
+## 32-bit or 64-bit download
+
+Many games have both a 32-bit and a 64-bit Windows version on Steam. SteamNX
+downloads the **32-bit** one, with its own start program (the launch entry
+Steam marks `osarch 32`), unless the Autorun on the card names itself a 64-bit
+build (`nx-amd64-...`). While no Autorun is on the card yet it takes the
+32-bit one too, as the Autorun release it installs runs 32-bit games only.
+
+- A game page that isn't installed says which version it downloads. A game
+  with only a 64-bit version is said so before the download (**Download
+  anyway** or Cancel).
+- **Verify and update** keep the version a game was installed with (`arch=`
+  in its `autorun-steam-install.ini`). A game installed by SteamNX 1.2.6 or
+  older with both versions on Steam has the 64-bit one: uninstall and install
+  it again to get the 32-bit one. Cloud saves are kept by Steam and aren't
+  touched by either.
+- If Autorun later gains a 64-bit build on your card, new downloads take the
+  64-bit version; games already installed keep theirs until reinstalled.
+
+## Store notes before a download
+
+From the game's public Steam store page (no account data is sent): the
+minimum memory (over 4 GB won't fit the Switch), Valve Anti-Cheat, an
+account with the game's maker, and **online only** (Steam lists online play
+and no single-player, as with Among Us). Online games usually sign in through
+the Steam client, which can't run here.
 
 ## Quake III Arena (AppID 2200): Q3ArenaNX
 

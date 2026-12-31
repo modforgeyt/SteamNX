@@ -17,7 +17,7 @@ struct kv {
   struct {
     uint64_t id;
     char exe[256];
-    int windows;
+    int windows, arch; /* arch: 32 or 64 from config/osarch, 0 when it says nothing */
   } launches[16];
   size_t launch_count;
 };
@@ -148,6 +148,8 @@ static int leaf(struct kv *k, unsigned int depth, const char *value) {
       strcpy(k->launches[i].exe, value);
     if (depth == 5 && !strcmp(k->path[4], "config") && !strcmp(key, "oslist"))
       k->launches[i].windows = token(value, "windows");
+    if (depth == 5 && !strcmp(k->path[4], "config") && !strcmp(key, "osarch"))
+      k->launches[i].arch = !strcmp(value, "32") ? 32 : !strcmp(value, "64") ? 64 : 0;
     return 1;
   }
   if (depth == 2 && !strcmp(k->path[1], "common")) {
@@ -250,13 +252,20 @@ static int object(struct kv *k, unsigned int depth) {
       return 0;
   }
 }
+/* Which version of a game with both a 32-bit and a 64-bit Windows depot is
+ * chosen: the 64-bit one, as Steam does, unless the Autorun on the card runs
+ * 32-bit programs only (steam_app.h). */
+static int prefer32;
+void steam_app_prefer32(int on) { __atomic_store_n(&prefer32, on ? 1 : 0, __ATOMIC_RELAXED); }
+int steam_app_prefers32(void) { return __atomic_load_n(&prefer32, __ATOMIC_RELAXED); }
+
 static int parse(const void *data, size_t size, uint32_t id,
-                 const char *language, struct steam_app *out, struct steam_depot *all) {
+                 const char *language, int force, struct steam_app *out, struct steam_depot *all) {
   struct steam_app a = {.id = id, .windows = -1};
   struct kv k = {
       .p = data, .end = (const unsigned char *)data + size, .app = &a, .all = all, .language = language};
   size_t i, n = 0;
-  int has64 = 0, language_depots = 0, selected_language = 0;
+  int has64 = 0, has32 = 0, want32, language_depots = 0, selected_language = 0;
   memset(out, 0, sizeof(*out));
   if (!size || size > 1024 * 1024 || !id || !language || !*language)
     return 0;
@@ -274,19 +283,29 @@ static int parse(const void *data, size_t size, uint32_t id,
     if (all[i].windows && all[i].language && !all[i].dlc_app &&
         !all[i].optional && all[i].arch64)
       has64 = 1;
+  for (i = 0; i < k.all_count; ++i)
+    if (all[i].windows && all[i].language && !all[i].dlc_app &&
+        !all[i].optional && all[i].arch32)
+      has32 = 1;
+  /* the 32-bit version when it is wanted and there is one; the other
+   * architecture's depots are left out either way */
+  want32 = has32 && (!has64 || (force == 32 || (!force && steam_app_prefers32())));
+  a.has32 = has32;
+  a.has64 = has64;
+  a.arch = want32 ? 32 : has64 ? 64 : 0;
   for (i = 0; i < 2 * k.all_count; ++i) {
     struct steam_depot *d = &all[i % k.all_count];
     /* Two passes over the depots: the optional ones, then the rest. */
     if ((i < k.all_count) != (d->optional != 0))
       continue;
-    if(d->windows && !d->dlc_app && !d->optional && !(has64 && d->arch32) && (d->manifest || d->source_app != id)){
+    if(d->windows && !d->dlc_app && !d->optional && !(want32 ? d->arch64 : has64 && d->arch32) && (d->manifest || d->source_app != id)){
       if (d->language_specific) {
         ++language_depots;if(d->language)++selected_language;
         if(d->english)a.english_available=1;
         a.available_languages |= d->languages;
       } else a.available_languages |= STEAM_LANGUAGE_BASE;
     }
-    if (!d->windows || !d->language || d->dlc_app || (has64 && d->arch32))
+    if (!d->windows || !d->language || d->dlc_app || (want32 ? d->arch64 : has64 && d->arch32))
       continue;
     if (!d->manifest && d->source_app == id)
       continue;
@@ -302,28 +321,36 @@ static int parse(const void *data, size_t size, uint32_t id,
   a.language_missing = language_depots && !selected_language &&
       (strcmp(language, STEAM_LANGUAGE_BASE_ID) || !(a.available_languages & STEAM_LANGUAGE_BASE));
   {
+    /* The lowest launch entry for the chosen architecture; else one that
+     * names none; else any Windows one. */
     uint64_t best = UINT64_MAX;
-    for (i = 0; i < k.launch_count; ++i)
-      if (k.launches[i].windows && k.launches[i].exe[0] &&
-          k.launches[i].id < best) {
-        best = k.launches[i].id;
-        strcpy(a.executable, k.launches[i].exe);
-      }
+    int pass;
+    for (pass = 0; pass < 3 && !a.executable[0]; ++pass)
+      for (i = 0; i < k.launch_count; ++i)
+        if (k.launches[i].windows && k.launches[i].exe[0] && k.launches[i].id < best &&
+            (pass == 2 || (pass == 0 ? a.arch && k.launches[i].arch == a.arch : !k.launches[i].arch))) {
+          best = k.launches[i].id;
+          strcpy(a.executable, k.launches[i].exe);
+        }
   }
   *out = a;
   return 1;
 }
-int steam_app_parse_language(const void *data, size_t size, uint32_t id,
-                    const char *language, struct steam_app *out) {
+int steam_app_parse_arch(const void *data, size_t size, uint32_t id,
+                    const char *language, int force, struct steam_app *out) {
   struct steam_depot *all = malloc(sizeof(*all) * STEAM_DEPOT_SEEN);
   int ok;
   if (!all) {
     memset(out, 0, sizeof(*out));
     return 0;
   }
-  ok = parse(data, size, id, language, out, all);
+  ok = parse(data, size, id, language, force, out, all);
   free(all);
   return ok;
+}
+int steam_app_parse_language(const void *data, size_t size, uint32_t id,
+                    const char *language, struct steam_app *out) {
+  return steam_app_parse_arch(data, size, id, language, 0, out);
 }
 int steam_app_parse(const void *data, size_t size, uint32_t id, struct steam_app *out) {
   return steam_app_parse_language(data, size, id, "english", out);

@@ -12,6 +12,7 @@ struct reqs_view {
     unsigned int ram_mb;   /* listed minimum memory, 0 if not listed */
     int anticheat;         /* Valve Anti-Cheat is listed */
     int other_account;     /* needs an account with the game's maker */
+    int single, online;    /* Steam lists Single-player / online play (PvP, co-op, MMO) */
 };
 
 void reqs_start(void);

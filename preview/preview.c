@@ -110,7 +110,10 @@ size_t steam_provider_installed_page(struct steam_provider *p, const char *s, si
 static uint32_t inspected;
 int steam_provider_inspect(struct steam_provider *p, uint32_t a) { (void)p; inspected = a; return 1; }
 void steam_provider_app_status(struct steam_provider *p, struct steam_app_view *o)
-{ (void)p; memset(o, 0, sizeof(*o)); o->app_id = inspected; o->state = 2; o->windows = 1; o->size = 503316480ull; }
+{ (void)p; memset(o, 0, sizeof(*o)); o->app_id = inspected; o->state = 2; o->windows = 1; o->size = 503316480ull;
+  /* Factorio as a game with only a 64-bit version, the others with both */
+  o->has64 = 1; o->has32 = inspected != 427520; o->arch = o->has32 ? 32 : 64; }
+void steam_app_prefer32(int on) { (void)on; }
 int steam_provider_install(struct steam_provider *p, uint32_t a) { (void)p; (void)a; return 1; }
 void steam_provider_pause_download(struct steam_provider *p) { (void)p; }
 void steam_provider_cancel_download(struct steam_provider *p) { (void)p; }

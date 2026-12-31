@@ -1,4 +1,6 @@
 - Quake III Arena now plays with Q3ArenaNX, a Switch port of its engine (by faithvoid)
+- Downloads games in their 32-bit version, the one Autorun runs
+- Says before a download when a game has only a 64-bit version or is online only
 - Says before Play when a game can't start in Autorun here, and why
-- Warns when a game needs Steam itself running
+- Warns about games with anti-cheat or that need Steam itself running
 - Crash reports show their date and version

@@ -72,6 +72,8 @@ static int cat_member(struct parser *p, const char *key, void *v)
     if (!strcmp(key, "id") && p->p < p->end && isdigit(*p->p)) {
         if (!json_uint(p, &id)) return 0;
         if (id == 8) c->v.anticheat = 1; /* Steam's category 8: Valve Anti-Cheat enabled */
+        if (id == 2) c->v.single = 1;    /* Single-player */
+        if (id == 36 || id == 38 || id == 20) c->v.online = 1; /* Online PvP, Online Co-op, MMO */
         return 1;
     }
     return skip_value(p);

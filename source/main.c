@@ -42,6 +42,7 @@
 #include "qrcodegen.h"
 #include "self_update.h"
 #include "steam_provider.h"
+#include "steam_app.h"
 #include "steam_cloud.h"
 #include "steam_storage.h"
 #include "ui.h"
@@ -335,6 +336,12 @@ static int autorun_kind_get(void)
     if (known && (Sint32)(now - at) < 2000) return kind;
     kind = autorun_build(RUNTIME, "sdmc:/switch/SteamNX/autorun-build.txt", autorun_name, sizeof(autorun_name));
     perf_set_box64_only(kind == AUTORUN_BOX64);
+    /* its WoW64 builds (nx-wow64-...) run 32-bit Windows programs only, so
+     * games are downloaded in their 32-bit version where they have one; so
+     * too while no Autorun is on the card yet, as its release that SteamNX
+     * installs is such a build. Only a build that names itself 64-bit
+     * (nx-amd64-...) gets the 64-bit version, as Steam gives it. */
+    steam_app_prefer32(strncmp(autorun_name, "nx-amd64-", 9) != 0);
     known = 1;
     at = now;
     return kind;
@@ -394,6 +401,30 @@ static u64 forwarder32(char *name, size_t cap)
  * 0 when nothing stands in the way, 1 when it can't start in this address
  * space and a 32-bit forwarder could start it (*fwd), 2 when it can't and
  * there is no forwarder, 3 when Steam's copy protection wraps it. */
+/* An anti-cheat that ships with the game's files, in the folder of the program
+ * or the one above it; its name, or NULL. Only looked for, never touched. */
+static const char *anticheat_files(const char *exe)
+{
+    static const char *const names[][2] = {
+        {"EasyAntiCheat", "Easy Anti-Cheat"}, {"EasyAntiCheat_EOS", "Easy Anti-Cheat"}, {"start_protected_game.exe", "Easy Anti-Cheat"},
+        {"BattlEye", "BattlEye"}, {"BEService.exe", "BattlEye"}, {"XignCode", "XIGNCODE3"}, {"GameGuard", "nProtect GameGuard"},
+    };
+    char dir[512], probe[640];
+    struct stat st;
+    int up, i;
+    snprintf(dir, sizeof(dir), "%s", exe);
+    for (up = 0; up < 2; ++up) {
+        char *slash = strrchr(dir, '/');
+        if (!slash || slash == dir) return NULL;
+        *slash = 0;
+        for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); ++i) {
+            if (snprintf(probe, sizeof(probe), "%s/%s", dir, names[i][0]) >= (int)sizeof(probe)) continue;
+            if (!stat(probe, &st)) return names[i][1];
+        }
+    }
+    return NULL;
+}
+
 static int play_problem(const char *exe, const char *game_name, char *title, size_t tcap, char *msg, size_t mcap, u64 *fwd)
 {
     struct pe_info pi;
@@ -408,6 +439,13 @@ static int play_problem(const char *exe, const char *game_name, char *title, siz
     steplog("launch: program base 0x%llx, %s, entry in %s, %d-bit address space%s", pi.image_base,
             pi.needs_low ? "can't be moved" : "can be moved", pi.entry_section[0] ? pi.entry_section : "no section", bits,
             pi.steam_wrapped ? ", wrapped by Steam" : "");
+    if (pi.machine == 64 && (autorun_kind_get(), !strncmp(autorun_name, "nx-wow64-", 9))) {
+        snprintf(title, tcap, "Autorun here runs 32-bit games only");
+        snprintf(msg, mcap, "This copy of %s is its 64-bit version, and the Autorun on this Switch (%s) starts 32-bit Windows programs only. "
+                 "If the game also has a 32-bit version, uninstall it and install it again: SteamNX now downloads the 32-bit one for this Autorun.",
+                 game_name, autorun_name);
+        return 2;
+    }
     if (low && bits && bits != 32) {
         if ((*fwd = forwarder32(fname, sizeof(fname)))) {
             snprintf(title, tcap, "Start through the 32-bit forwarder?");
@@ -420,6 +458,15 @@ static int play_problem(const char *exe, const char *game_name, char *title, siz
                  "In Autorun's Settings, Make a 32-bit forwarder starts Autorun where it fits. Autorun warns that it installs as an application, "
                  "and consoles have been banned for homebrew in that list: use emuMMC only.%s", game_name, bits, drm);
         return 2;
+    }
+    {
+        const char *ac = anticheat_files(exe);
+        if (ac) {
+            snprintf(title, tcap, "Uses %s", ac);
+            snprintf(msg, mcap, "%s comes with %s, which checks for a real Windows PC and usually needs the Steam client, so it will probably refuse to start here. "
+                     "SteamNX doesn't get around it. Try anyway?", game_name, ac);
+            return 3;
+        }
     }
     if (pi.steam_wrapped) {
         snprintf(title, tcap, "This game needs Steam");
@@ -934,6 +981,8 @@ static void reqs_notes(uint32_t app, int x, int *y, int wrap)
     }
     if (r.anticheat) note(x, y, C_WARN, wrap, "Uses Valve Anti-Cheat, which needs the Steam client. Online play won't work here.");
     if (r.other_account) note(x, y, C_DIM, wrap, "Needs an account with the game's maker, which may need its own launcher.");
+    if (r.online && !r.single)
+        note(x, y, C_WARN, wrap, "Steam lists online play and no single-player. Online games usually sign in through the Steam client, which can't run here, so it probably won't be playable.");
 }
 
 static void toast_draw(const char *s)
@@ -1194,7 +1243,7 @@ static void feed_build(const uint32_t *apps, size_t n)
 
 /* ---------- app ---------- */
 enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE, S_CLOUD, S_LOGS, S_LAUNCH, S_CHAT };
-enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL, C_FORWARDER32, C_INFO, C_STEAM_DRM };
+enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL, C_FORWARDER32, C_INFO, C_STEAM_DRM, C_INSTALL_64 };
 enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS };
 static const char *const act_label[] = {"Play", "Install", "Resume download", "Pause", "Resume", "Start over",
                                         "Delete download", "Properties", "Verify and update", "Uninstall", "News"};
@@ -1221,6 +1270,7 @@ int main(int argc, char **argv)
     int want_play = 0, start_game = 0, ask_exit = 0, cl_sel = 0, cl_note = 0, cl_told = 0, pp;
     char dlg_title[96] = "", dlg_msg[640] = "";
     u64 dlg_fwd = 0, l_forwarder = 0;
+    int dlg_low = 0; /* the download asked about also needs more space than is free */
     int l_engine = 0; /* this Play goes to Q3ArenaNX */
     /* Crash logs: shown first after a run that didn't close normally, and
      * before sign-in then, since the crash came after it. */
@@ -1309,6 +1359,7 @@ int main(int argc, char **argv)
     self_update_start(argc > 0 ? argv[0] : NULL); /* looks on GitHub for a newer SteamNX */
     logshare_self(argc > 0 && argv[0] && argv[0][0] ? argv[0] : "sdmc:/switch/SteamNX/SteamNX.nro");
     logshare_self_bits(address_bits());
+    autorun_kind_get(); /* which Autorun build: decides 32-bit or 64-bit downloads */
     p = steam_provider_create();
     if (!p) { steplog("steam start failed"); return 1; }
     if (crashed) screen = S_LOGS; /* sign-in waits until this screen is left */
@@ -2508,7 +2559,7 @@ int main(int argc, char **argv)
                 "", "", "",
             };
             static const char *const yes[] = {"", "Log out", "Uninstall", "Delete", "Verify", "Install anyway", "Play anyway", "Exit",
-                                              "Start it there", "OK", "Play anyway"};
+                                              "Start it there", "OK", "Play anyway", "Download anyway"};
             const int dyn = confirm >= C_FORWARDER32, one = confirm == C_INFO;
             const struct steam_game *bg = NULL;
             int cw, yw, cx;
@@ -2567,6 +2618,11 @@ int main(int argc, char **argv)
                     else { if (!play_app) play_app = game.app_id; l_forwarder = c == C_FORWARDER32 ? dlg_fwd : 0; l_engine = 0; want_play = 1; }
                     break;
                 case C_INFO: break;
+                case C_INSTALL_64:
+                    if (dlg_low) { confirm = C_INSTALL_LOW; screen = S_CONFIRM; dlg_sel = 0; }
+                    else if (steam_provider_install(p, game.app_id)) snprintf(dl_name, sizeof(dl_name), "%s", game.name);
+                    else snprintf(why, sizeof(why), "Couldn't start the download right now.");
+                    break;
                 default: break;
                 }
                 if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
@@ -2926,6 +2982,10 @@ int main(int argc, char **argv)
                     int ny;
                     text(f_big, px + 24, y, C_TEXT, AL_LEFT, 0, "Not installed");
                     ny = y + 46 + text_wrap(f_small, px + 24, y + 46, C_DIM, pw - 48, "Install downloads it from Steam to the SD card. Then press Play to start it with Autorun.") + 10;
+                    if (av.has64 && !strncmp(autorun_name, "nx-wow64-", 9))
+                        note(px + 24, &ny, av.has32 ? C_DIM : C_WARN, pw - 48, av.has32
+                             ? "Downloads the game's 32-bit version, the one Autorun here can start."
+                             : "Only a 64-bit version, and Autorun here starts 32-bit games only, so it won't start.");
                     reqs_notes(game.app_id, px + 24, &ny, pw - 48);
                 }
                 if (rv.app_id == game.app_id && rv.error && !rv.busy) text(f_small, px + 24, 560 + oy, C_BAD, AL_LEFT, 0, "Uninstall failed (error %u).", rv.error);
@@ -3027,7 +3087,15 @@ int main(int argc, char **argv)
                         break;
                     case A_INSTALL:
                     case A_RESUME_DL:
-                        if (!partial && av.size && freeb && av.size > freeb) { confirm = C_INSTALL_LOW; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; }
+                        /* a game with only a 64-bit Windows version, on an Autorun that runs 32-bit programs only: said before the download */
+                        if (!partial && ready && av.arch == 64 && !av.has32 && (autorun_kind_get(), !strncmp(autorun_name, "nx-wow64-", 9))) {
+                            snprintf(dlg_title, sizeof(dlg_title), "Only a 64-bit version");
+                            snprintf(dlg_msg, sizeof(dlg_msg), "%s comes only as a 64-bit Windows program, and the Autorun on this Switch (%s) starts 32-bit programs only, "
+                                     "so it won't start here. Download it anyway?", game.name, autorun_name);
+                            dlg_low = av.size && freeb && av.size > freeb;
+                            confirm = C_INSTALL_64; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0;
+                        }
+                        else if (!partial && av.size && freeb && av.size > freeb) { confirm = C_INSTALL_LOW; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; }
                         else if (steam_provider_install(p, game.app_id)) snprintf(dl_name, sizeof(dl_name), "%s", game.name);
                         else { snprintf(toast, sizeof(toast), "Another download or removal is running. Wait for it to finish."); toast_until = now + 5000; }
                         break;

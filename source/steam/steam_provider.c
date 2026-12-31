@@ -534,6 +534,9 @@ authenticated:
             view.error = backend.error;
           } else {
             view.windows = app.windows;
+            view.has32 = app.has32;
+            view.has64 = app.has64;
+            view.arch = app.arch;
             strcpy(view.installscript,app.installscript);
             view.language_missing = app.language_missing;
             view.english_available = app.english_available;

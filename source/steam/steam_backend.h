@@ -5,7 +5,10 @@
 struct steam_backend { struct steam_cm *cm;uint64_t account,job;uint32_t session,cell_id;unsigned int error,concurrency;char language[32];
     /* Bit per CDN host of the last server list: content may be requested
      * over plain HTTP / the host answers HTTPS at all. */
-    unsigned int plain_hosts,tls_hosts; };
+    unsigned int plain_hosts,tls_hosts;
+    /* which version of a game with both: 0 as steam_app_prefer32 says, 32 or
+     * 64 that one, -1 as SteamNX before 1.2.7 chose (64-bit when there is one) */
+    int arch; };
 int steam_backend_app(struct steam_backend *,uint32_t,struct steam_app *);
 int steam_backend_depot(struct steam_backend *,uint32_t app,const struct steam_depot *,unsigned char key[32],uint64_t *code);
 int steam_backend_servers(struct steam_backend *,char hosts[8][128],size_t *count);
