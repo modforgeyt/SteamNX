@@ -225,6 +225,8 @@ signing in. **Crash logs** is also on the sign-in screen and in the side menu.
 - `setup.txt` names the Autorun build and whether its Windows files are
   there, and shows the game's folder and the files beside the game
   (`.wine-nx.txt`, `.box64.txt`, `.args.txt`).
+- Each crash report says when it was written and, for SteamNX, which
+  version wrote it, so an old one doesn't pass for a new crash.
 - Crash reports since the last Play are sent from any app, each named;
   otherwise the newest from SteamNX or Autorun. Older reports from other apps
   (Tinfoil, for example) are named, not sent.
@@ -247,6 +249,26 @@ signing in. **Crash logs** is also on the sign-in screen and in the side menu.
 - SteamNX's own log times each step from Play to the hand-over to Autorun
   (`launch:` lines) and names the Autorun build on the card.
 - **Continue to sign-in** (or B) closes it, then signs in as usual.
+
+## Before Play: programs Autorun can't start here
+
+SteamNX reads the game's program before Play, with the same rule Autorun uses:
+
+- **Needs the low 4 GB.** A program with no relocations, linked for an
+  address under 4 GB (Steam's `quake3.exe` is linked for 0x400000), can only
+  load there. Autorun started from the Homebrew Menu has a 36-bit address
+  space, which begins above it, so such a game closes at once (its log says
+  `status c0000018`). If you made Autorun's **32-bit forwarder** (Autorun,
+  Settings, **Make a 32-bit forwarder**), SteamNX offers to start the game
+  through it: it closes, and the console opens the forwarder, which picks the
+  game up from Autorun's `run-next.txt`. If not, it says where Autorun makes
+  one. Autorun warns that the forwarder installs as an application, and that
+  consoles have been banned for homebrew in that list: use emuMMC only.
+  SteamNX never installs it. A game's **Address space** set in Autorun
+  (`address-space=` in its `.wine-nx.txt`) comes first.
+- **Wrapped by Steam.** A program whose entry point is in a `.bind` section is
+  wrapped by Steam's own copy protection, which starts only with the Steam
+  client running. SteamNX says so before Play; it doesn't get around it.
 
 ## First test: Quake III Arena (AppID 2200)
 

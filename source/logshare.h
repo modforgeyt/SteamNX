@@ -33,7 +33,13 @@ void logshare_stop(void);
  * it was then (-1 when there was none), so a log the start didn't touch is
  * told apart. */
 
+/* This SteamNX's own NRO, whose build id tells its crash reports from older
+ * versions', and its address space, for setup.txt. Called once at start. */
+void logshare_self(const char *nro);
+void logshare_self_bits(int bits);
+
 /* For tests. */
+void logshare_crash_detail(const char *file, const char *report, size_t n, char *out, size_t cap);
 int logshare_crash_module(const char *report, size_t n, char *out, size_t cap);
 int logshare_crash_owner(const char *module);
 size_t logshare_clean(char *text, size_t n);

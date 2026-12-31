@@ -340,6 +340,96 @@ static int autorun_kind_get(void)
     return kind;
 }
 
+/* The address space this process has. Autorun's runtime, loaded into this
+ * same process after SteamNX closes, gets the same one. */
+static int address_bits(void)
+{
+#ifdef __SWITCH__
+    u64 base = 0, size = 0, limit;
+    if (R_FAILED(svcGetInfo(&base, InfoType_AslrRegionAddress, CUR_PROCESS_HANDLE, 0)) ||
+        R_FAILED(svcGetInfo(&size, InfoType_AslrRegionSize, CUR_PROCESS_HANDLE, 0))) return 0;
+    limit = base + size;
+    return limit <= 0x100000000ull ? 32 : limit <= 0x1000000000ull ? 36 : 39;
+#else
+    return 36; /* the desktop preview pretends to be a usual Homebrew Menu start */
+#endif
+}
+
+/* Autorun's 32-bit forwarder, as its Settings named it (launcher.txt beside the
+ * runtime), when the console still has that application. 0 when there is none. */
+static u64 forwarder32(char *name, size_t cap)
+{
+    char text[8192], v[64];
+    size_t n;
+    u64 id;
+    FILE *f = fopen(ROOT "/launcher.txt", "rb");
+    if (cap) name[0] = 0;
+    if (!f) return 0;
+    n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = 0;
+    if (!perf_kv_get(text, "forwarder-32bit", v, sizeof(v)) || !(id = strtoull(v, NULL, 16))) return 0;
+    if (cap && (!perf_kv_get(text, "forwarder-32bit-name", name, cap) || !name[0])) snprintf(name, cap, "%016llX", (unsigned long long)id);
+#ifdef __SWITCH__
+    {
+        NsApplicationRecord rec[64];
+        s32 offset = 0, got = 0;
+        int found = 0, i;
+        if (R_FAILED(nsInitialize())) return 0;
+        do {
+            got = 0;
+            if (R_FAILED(nsListApplicationRecord(rec, 64, offset, &got))) break;
+            for (i = 0; i < got && !found; ++i) found = rec[i].application_id == id;
+            offset += got;
+        } while (!found && got == 64 && offset < 4096);
+        nsExit();
+        return found ? id : 0;
+    }
+#else
+    return 0;
+#endif
+}
+
+/* Checks a game's program before Play. Fills title and msg, and returns
+ * 0 when nothing stands in the way, 1 when it can't start in this address
+ * space and a 32-bit forwarder could start it (*fwd), 2 when it can't and
+ * there is no forwarder, 3 when Steam's copy protection wraps it. */
+static int play_problem(const char *exe, const char *game_name, char *title, size_t tcap, char *msg, size_t mcap, u64 *fwd)
+{
+    struct pe_info pi;
+    int bits = address_bits(), low, set;
+    char fname[96];
+    const char *drm = "";
+    *fwd = 0;
+    if (!pe_info_read(exe, &pi)) return 0;
+    set = perf_address_space(exe);
+    low = set >= 0 ? set : pi.needs_low;
+    if (pi.steam_wrapped) drm = " This program is also wrapped by Steam's own copy protection, so it probably needs Steam running and would still close.";
+    steplog("launch: program base 0x%llx, %s, entry in %s, %d-bit address space%s", pi.image_base,
+            pi.needs_low ? "can't be moved" : "can be moved", pi.entry_section[0] ? pi.entry_section : "no section", bits,
+            pi.steam_wrapped ? ", wrapped by Steam" : "");
+    if (low && bits && bits != 32) {
+        if ((*fwd = forwarder32(fname, sizeof(fname)))) {
+            snprintf(title, tcap, "Start through the 32-bit forwarder?");
+            snprintf(msg, mcap, "%s's program has to load at a fixed place in the low 4 GB of memory, which Autorun here (%d-bit) can't give it. "
+                     "Your %s can. SteamNX closes, and the console opens the forwarder, which starts the game.%s", game_name, bits, fname, drm);
+            return 1;
+        }
+        snprintf(title, tcap, "Needs Autorun's 32-bit forwarder");
+        snprintf(msg, mcap, "%s's program has to load at a fixed place in the low 4 GB of memory, and Autorun here (%d-bit) starts above it, so it would close at once. "
+                 "In Autorun's Settings, Make a 32-bit forwarder starts Autorun where it fits. Autorun warns that it installs as an application, "
+                 "and consoles have been banned for homebrew in that list: use emuMMC only.%s", game_name, bits, drm);
+        return 2;
+    }
+    if (pi.steam_wrapped) {
+        snprintf(title, tcap, "This game needs Steam");
+        snprintf(msg, mcap, "%s's program is wrapped by Steam's own copy protection, which starts only with the Steam client running. "
+                 "The Steam client can't run here, so the game will probably close at once. Try anyway?", game_name);
+        return 3;
+    }
+    return 0;
+}
+
 /* For the Crash logs screen: which game went to Autorun, and how its own log
  * looked just before, so a log the start never touched is told apart. */
 static void note_played(const char *exe)
@@ -385,6 +475,27 @@ static int launch(const char *exe, char *why, size_t whylen)
         return 0;
     }
     note_played(exe);
+    return 1;
+}
+
+/* The game goes to Autorun's run-next.txt, which Autorun started from its
+ * 32-bit forwarder picks up (as its own launcher does). */
+static int forwarder_handover(const char *exe, char *why, size_t whylen)
+{
+    FILE *f;
+    if (!is_file(RUNTIME)) { snprintf(why, whylen, "Autorun isn't installed yet. Install it from the Autorun screen."); return 0; }
+    if (strncmp(exe, DRIVE_C, strlen(DRIVE_C)) || strchr(exe, '\n') || strlen(exe) > 480 || !is_file(exe)) {
+        snprintf(why, whylen, "The game's program file is missing or in an unsupported place.");
+        return 0;
+    }
+    if (!full_memory()) { snprintf(why, whylen, "Start SteamNX by holding R on a game to open the forwarder from here."); return 0; }
+    if (!(f = fopen(ROOT "/run-next.txt", "w")) || fprintf(f, "%s\n", exe) < 0 || fclose(f)) {
+        if (f) remove(ROOT "/run-next.txt");
+        snprintf(why, whylen, "Couldn't write Autorun's run-next.txt.");
+        return 0;
+    }
+    note_played(exe);
+    steplog("launch: handing over to Autorun's 32-bit forwarder");
     return 1;
 }
 
@@ -989,7 +1100,7 @@ static void feed_build(const uint32_t *apps, size_t n)
 
 /* ---------- app ---------- */
 enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE, S_CLOUD, S_LOGS, S_LAUNCH, S_CHAT };
-enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL };
+enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL, C_FORWARDER32, C_INFO, C_STEAM_DRM };
 enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS };
 static const char *const act_label[] = {"Play", "Install", "Resume download", "Pause", "Resume", "Start over",
                                         "Delete download", "Properties", "Verify and update", "Uninstall", "News"};
@@ -1013,7 +1124,9 @@ int main(int argc, char **argv)
     int up_sel = 0, up_told = 0, si_sel = 0, si_started = 0, si_error = 0, off_sel = 0;
     Uint32 inst_at = 0;
     /* Starting a game: its cloud saves first when signed in (S_CLOUD). */
-    int want_play = 0, start_game = 0, ask_exit = 0, cl_sel = 0, cl_note = 0, cl_told = 0;
+    int want_play = 0, start_game = 0, ask_exit = 0, cl_sel = 0, cl_note = 0, cl_told = 0, pp;
+    char dlg_title[96] = "", dlg_msg[640] = "";
+    u64 dlg_fwd = 0, l_forwarder = 0;
     /* Crash logs: shown first after a run that didn't close normally, and
      * before sign-in then, since the crash came after it. */
     int crashed = 0, root_set = 0, lg_started = 0;
@@ -1099,6 +1212,8 @@ int main(int argc, char **argv)
     recent_load();
     autorun_setup_start(ROOT); /* finishes or undoes a cut-off install, then looks for updates */
     self_update_start(argc > 0 ? argv[0] : NULL); /* looks on GitHub for a newer SteamNX */
+    logshare_self(argc > 0 && argv[0] && argv[0][0] ? argv[0] : "sdmc:/switch/SteamNX/SteamNX.nro");
+    logshare_self_bits(address_bits());
     p = steam_provider_create();
     if (!p) { steplog("steam start failed"); return 1; }
     if (crashed) screen = S_LOGS; /* sign-in waits until this screen is left */
@@ -1466,7 +1581,10 @@ int main(int argc, char **argv)
                     snprintf(launch_exe, sizeof(launch_exe), "%s", exe);
                     play_app = app;
                     play_back = S_OFFLINE;
-                    if (steam_api_use(exe) == STEAM_API_REQUIRED) { confirm = C_LAUNCH_STEAMAPI; back = S_OFFLINE; screen = S_CONFIRM; dlg_sel = 0; }
+                    l_forwarder = 0;
+                    if ((pp = play_problem(exe, inst[off_sel].name, dlg_title, sizeof(dlg_title), dlg_msg, sizeof(dlg_msg), &dlg_fwd)))
+                        { confirm = pp == 1 ? C_FORWARDER32 : pp == 2 ? C_INFO : C_STEAM_DRM; back = S_OFFLINE; screen = S_CONFIRM; dlg_sel = pp == 2; }
+                    else if (steam_api_use(exe) == STEAM_API_REQUIRED) { confirm = C_LAUNCH_STEAMAPI; back = S_OFFLINE; screen = S_CONFIRM; dlg_sel = 0; }
                     else want_play = 1;
                 }
                 if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
@@ -2130,7 +2248,7 @@ int main(int argc, char **argv)
                         snprintf(l_note, sizeof(l_note), "Autorun sets up its Windows components once first, then starts the game by itself.");
                 }
                 if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
-                else if (!why[0] && launch(launch_exe, why, sizeof(why))) {
+                else if (!why[0] && (l_forwarder ? forwarder_handover(launch_exe, why, sizeof(why)) : launch(launch_exe, why, sizeof(why)))) {
                     steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
                     recent_add(play_app);
                     steplog("launch: checks done after %u ms, closing SteamNX", (unsigned)(now - l_t0));
@@ -2278,7 +2396,7 @@ int main(int argc, char **argv)
             }
         } else if (screen == S_CONFIRM) {
             static const char *const title[] = {"", "Log out?", "Uninstall this game?", "Delete the download?", "Verify and update?",
-                                                "Not much free space", "This game needs Steam", "A download is running"};
+                                                "Not much free space", "This game needs Steam", "A download is running", "", "", ""};
             static const char *const msg[] = {
                 "",
                 "This deletes the saved sign-in from this Switch. Installed games stay on the SD card.",
@@ -2288,8 +2406,11 @@ int main(int argc, char **argv)
                 "There may not be enough free space on the SD card for this game. Install anyway?",
                 "This game's program needs steam_api.dll to start, which talks to the Steam client. The Steam client can't run here, so the game will probably close or show a Steam error. Try anyway?",
                 "What's downloaded is kept, and the download resumes when you open the game and choose Resume.",
+                "", "", "",
             };
-            static const char *const yes[] = {"", "Log out", "Uninstall", "Delete", "Verify", "Install anyway", "Play anyway", "Exit"};
+            static const char *const yes[] = {"", "Log out", "Uninstall", "Delete", "Verify", "Install anyway", "Play anyway", "Exit",
+                                              "Start it there", "OK", "Play anyway"};
+            const int dyn = confirm >= C_FORWARDER32, one = confirm == C_INFO;
             const struct steam_game *bg = NULL;
             int cw, yw, cx;
             if (back == S_LIBRARY && tab >= 0 && tab_n[tab]) bg = lib + tab_list[tab][sel[tab] < tab_n[tab] ? sel[tab] : 0];
@@ -2300,16 +2421,18 @@ int main(int argc, char **argv)
             fill(0, 0, SW, SH, (SDL_Color){0, 0, 0, 120});
             shadow(250, 180, 780, 340, 28, 180);
             rrect(250, 180, 780, 340, 28, (SDL_Color){30, 34, 42, 252});
-            text(f_big, 290, 214, C_TEXT, AL_LEFT, 700, "%s", title[confirm]);
-            text_wrap(f_mid, 290, 266, C_DIM, 700, "%s", msg[confirm]);
+            text(f_big, 290, 214, C_TEXT, AL_LEFT, 700, "%s", dyn ? dlg_title : title[confirm]);
+            text_wrap(dyn ? f_small : f_mid, 290, 266, C_DIM, 700, "%s", dyn ? dlg_msg : msg[confirm]);
             yw = text_width(f_bold, yes[confirm]) + 64;
             cw = text_width(f_bold, "Cancel") + 64;
             cx = 990 - yw - 16 - cw;
-            focus_pill(H_DLG + 0, cx, 436, "Cancel", dlg_sel == 0, 0);
+            if (one) dlg_sel = 1;
+            else focus_pill(H_DLG + 0, cx, 436, "Cancel", dlg_sel == 0, 0);
             focus_pill(H_DLG + 1, 990 - yw, 436, yes[confirm], dlg_sel == 1, 0);
             {
                 static const char *const h[] = {"B", "Cancel", "A", "OK"};
-                hint_bar(h, 2);
+                static const char *const h1[] = {"B", "Close", "A", "OK"};
+                hint_bar(one ? h1 : h, 2);
             }
             if (tap == H_DLG || tap == H_DLG + 1) { dlg_sel = tap - H_DLG; down |= HidNpadButton_A; }
             if (down & HidNpadButton_AnyLeft) dlg_sel = 0;
@@ -2339,6 +2462,12 @@ int main(int argc, char **argv)
                     else { if (!play_app) play_app = game.app_id; want_play = 1; }
                     break;
                 case C_EXIT_DL: quit = 1; break;
+                case C_FORWARDER32:
+                case C_STEAM_DRM:
+                    if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
+                    else { if (!play_app) play_app = game.app_id; l_forwarder = c == C_FORWARDER32 ? dlg_fwd : 0; want_play = 1; }
+                    break;
+                case C_INFO: break;
                 default: break;
                 }
                 if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
@@ -2787,7 +2916,10 @@ int main(int argc, char **argv)
                             snprintf(launch_exe, sizeof(launch_exe), "%s", exe);
                             play_app = game.app_id;
                             play_back = S_GAME;
-                            if (steamapi == STEAM_API_REQUIRED) { confirm = C_LAUNCH_STEAMAPI; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; }
+                            l_forwarder = 0;
+                            if ((pp = play_problem(exe, game.name, dlg_title, sizeof(dlg_title), dlg_msg, sizeof(dlg_msg), &dlg_fwd)))
+                                { confirm = pp == 1 ? C_FORWARDER32 : pp == 2 ? C_INFO : C_STEAM_DRM; back = S_GAME; screen = S_CONFIRM; dlg_sel = pp == 2; }
+                            else if (steamapi == STEAM_API_REQUIRED) { confirm = C_LAUNCH_STEAMAPI; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0; }
                             else want_play = 1;
                             if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
                         }
@@ -3093,5 +3225,10 @@ int main(int argc, char **argv)
     plExit();
     socketExit();
     remove(RUN_MARKER); /* closed normally */
+#ifdef __SWITCH__
+    /* Autorun's 32-bit forwarder: the console opens it once this app has closed.
+     * The game waits for it in Autorun's run-next.txt. */
+    if (launching && l_forwarder && R_FAILED(appletRequestLaunchApplication(l_forwarder, NULL))) remove(ROOT "/run-next.txt");
+#endif
     return 0;
 }

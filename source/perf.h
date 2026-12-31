@@ -44,6 +44,10 @@ int perf_uses_box64(const char *exe);
  * set it, gets the Box64 options it stands for. 1 when the file was written. */
 int perf_sync_box64(const char *exe);
 
+/* The game's Address space set in Autorun (address-space=): 1 the low 4 GB,
+ * 0 anywhere, -1 not set. */
+int perf_address_space(const char *exe);
+
 /* For tests: key=value editing with Autorun's rules (keys in any case,
  * spaces around '=' allowed, every other line kept). */
 int perf_kv_get(const char *text, const char *key, char *out, size_t cap);

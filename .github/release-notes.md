@@ -1,3 +1,4 @@
-- Crash logs show everything about the last game start in one go
-- Fast preset keeps Autorun's own Box64 settings
-- Smoother Autorun screen
+- Says before Play when a game can't start in Autorun here, and why
+- Starts such games through Autorun's 32-bit forwarder if you made one
+- Warns when a game needs Steam itself running
+- Crash reports show their date and version

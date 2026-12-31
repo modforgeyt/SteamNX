@@ -369,3 +369,14 @@ int perf_sync_box64(const char *exe)
     if (load(bpath, text, sizeof(text)) >= 0 && !strcmp(text, want)) return 0;
     return store(bpath, want) ? 1 : 0;
 }
+
+int perf_address_space(const char *exe)
+{
+    char path[640], text[KV_MAX], v[32];
+    if (!side_path(exe, ".wine-nx.txt", path, sizeof(path)) || load(path, text, sizeof(text)) < 0 ||
+        !perf_kv_get(text, "address-space", v, sizeof(v))) return -1;
+    /* Autorun's launcher_settings_read */
+    if (!strcasecmp(v, "32-bit") || !strcmp(v, "32")) return 1;
+    if (!strcasecmp(v, "any")) return 0;
+    return -1;
+}

@@ -11,4 +11,19 @@ int pe_imports_steam_api(const char *path);
  * couldn't be read as a PE file. */
 int pe_machine(const char *path);
 
+/* What the headers say about where and how the program starts. */
+struct pe_info {
+    int ok;                     /* read as a PE file */
+    int machine;                /* 32, 64, or 0 for another kind */
+    unsigned long long image_base;
+    unsigned int image_size, entry_rva, relocs, sections;
+    int relocs_stripped, dynamic_base;
+    int needs_low;              /* can't be moved from its address in the low 4 GB (Autorun's rule) */
+    char entry_section[9];      /* name of the section the entry point is in, "" if none */
+    int entry_last;             /* that section is the last one */
+    int steam_wrapped;          /* the entry point is in .bind: Steam's own copy protection */
+};
+/* 1 when path was read; info is zeroed otherwise. */
+int pe_info_read(const char *path, struct pe_info *info);
+
 #endif

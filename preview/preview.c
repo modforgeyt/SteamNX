@@ -249,7 +249,7 @@ enum news_state news_get(uint32_t app, struct news_item *out, size_t max, size_t
 }
 
 /* ---- the script: one step per frame ---- */
-enum { WAIT, SAVE, PRESS, SET_QR, SET_LIBRARY, SET_INSTALLED, AR_INSTALLING, AR_DONE, CLOUD_CHOOSE, QUIT };
+enum { WAIT, SAVE, PRESS, SET_QR, SET_LIBRARY, SET_INSTALLED, AR_INSTALLING, AR_DONE, CLOUD_CHOOSE, Q3_FIXED, QUIT };
 struct step { int op; long arg; const char *name; };
 #define W8 {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}, {WAIT, 0, 0}
 #define W24 W8, W8, W8
@@ -280,7 +280,9 @@ static const struct step script[] = {
     {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8,
     {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "18-update"},
     {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_AnyLeft, 0}, W8,
-    {PRESS, HidNpadButton_AnyLeft, 0}, W8, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "19-loading-cloud-saves"},
+    {PRESS, HidNpadButton_AnyLeft, 0}, W8,
+    {Q3_FIXED, 1, 0}, {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "19-needs-32-bit-forwarder"}, {PRESS, HidNpadButton_B, 0}, W8, {Q3_FIXED, 0, 0},
+    {PRESS, HidNpadButton_A, 0}, W24, {SAVE, 0, "19-loading-cloud-saves"},
     {CLOUD_CHOOSE, 0, 0}, W24, {SAVE, 0, "20-cloud-choose"},
     {PRESS, HidNpadButton_B, 0}, W8, {PRESS, HidNpadButton_Minus, 0}, W24,
     {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8, {PRESS, HidNpadButton_AnyDown, 0}, W8,
@@ -333,6 +335,27 @@ void preview_present(SDL_Renderer *r)
                                                 .bytes_per_second = 6.4 * 1024 * 1024};
         snprintf(download.file, sizeof(download.file), "baseq3/pak0.pk3");
         break;
+    case Q3_FIXED: {
+        /* the Steam quake3.exe's header as its Autorun log describes it: no
+         * relocations at 0x400000, the entry point in a last .bind section;
+         * or back to a bare header that the checks let through */
+        static const char *const path = "sdmc:/switch/wine/drive_c/Steam/Quake 3 Arena/quake3.exe";
+        unsigned char h[1024] = {0};
+        static const char *const names[] = {".text", ".rdata", ".data", ".rsrc", ".bind"};
+        static const unsigned va[] = {0x1000, 0x9a000, 0xbd000, 0x85f000, 0x86d000};
+        FILE *f = fopen(path, "wb");
+        int i;
+#define P32(o, v) do { unsigned v_ = (v); h[(o)] = (unsigned char)v_; h[(o) + 1] = (unsigned char)(v_ >> 8); h[(o) + 2] = (unsigned char)(v_ >> 16); h[(o) + 3] = (unsigned char)(v_ >> 24); } while (0)
+        h[0] = 'M'; h[1] = 'Z'; P32(0x3c, 64); memcpy(h + 64, "PE\0\0", 4); h[68] = 0x4c; h[69] = 0x01;
+        if (s->arg) {
+            h[70] = 5; h[84] = 224; h[86] = 0x03; h[87] = 0x01;
+            h[88] = 0x0b; h[89] = 0x01; P32(88 + 16, 0x86d000); P32(88 + 28, 0x400000); P32(88 + 56, 0x86e000); P32(88 + 92, 16);
+            for (i = 0; i < 5; ++i) { memcpy(h + 88 + 224 + i * 40, names[i], strlen(names[i])); P32(88 + 224 + i * 40 + 8, 0x1000); P32(88 + 224 + i * 40 + 12, va[i]); }
+        }
+#undef P32
+        if (f) { fwrite(h, 1, sizeof(h), f); fclose(f); }
+        break;
+    }
     case SET_INSTALLED:
         installed_q3 = 1;
         download = (struct steam_download_view){.state = STEAM_DOWNLOAD_COMPLETE, .app_id = 2200,

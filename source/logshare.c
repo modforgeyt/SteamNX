@@ -4,6 +4,8 @@
 #define _GNU_SOURCE /* memmem */
 #include "logshare.h"
 #include "autorun_env.h"
+#include "pe_scan.h"
+#include <time.h>
 #include <SDL2/SDL.h>
 #include <dirent.h>
 #include <errno.h>
@@ -219,6 +221,60 @@ int logshare_crash_owner(const char *module)
     return 0;
 }
 
+/* SteamNX's own builds, by the build id a crash report names as Module Id,
+ * so an old report can't pass for a new crash. This build reads its own. */
+static const struct { const char *id, *version; } builds_known[] = {
+    {"d868b07bd0b157eb72fe40440495ebc236eb970c", "1.0.0 beta"}, {"92f9dcd05016eec55d8980e7f9985bb41f8c791b", "1.0.0 beta 2"},
+    {"b5a467b0a7f122052a75c4e6cfa18b0da43ecb02", "1.0.0"}, {"8e74906daf762f5ed25efe28403d96268878b590", "1.1.0"},
+    {"7ae54080b5be2ee66d831c20fcdadb7b5a25ee7d", "1.2.0"}, {"d5246ea32cac95b698f2447c41df02debe54f0e0", "1.2.1"},
+    {"d38dcfda3aaf170fb3f2629d5c4b4adb41862bfe", "1.2.2"}, {"e737a876cfb2911ad28e91b31ccae61307d1af56", "1.2.3"},
+    {"4737cfef66bcedf3b55d890c9dce4944839c90d3", "1.2.4"}, {"c24e077b1e8cd7eb8c4e00b70b431b2d0bcedce1", "1.2.5"},
+    {"61770fb8a45805527457e2716798ff1729121815", "1.2.6"},
+};
+static char self_id[41];
+static int self_bits;
+void logshare_self_bits(int bits) { self_bits = bits; }
+void logshare_self(const char *nro)
+{
+    unsigned char h[0x60];
+    FILE *f = fopen(nro, "rb");
+    size_t i;
+    self_id[0] = 0;
+    if (!f) return;
+    if (fread(h, 1, sizeof(h), f) == sizeof(h) && !memcmp(h + 0x10, "NRO0", 4))
+        for (i = 0; i < 20; ++i) snprintf(self_id + i * 2, 3, "%02x", h[0x40 + i]);
+    fclose(f);
+}
+/* When a crash report was written (Atmosphère names it after the time, in
+ * seconds) and, for SteamNX, which build it is from. */
+void logshare_crash_detail(const char *file, const char *report, size_t n, char *out, size_t cap)
+{
+    char when[48] = "unknown time", id[41] = "";
+    const char *m = memmem(report, n, "Module Id:", 10);
+    unsigned long long t = 0;
+    size_t i, k = 0;
+    for (i = 0; file[i] >= '0' && file[i] <= '9' && i < 20; ++i) t = t * 10 + (unsigned)(file[i] - '0');
+    if (i >= 9 && t > 1500000000ull && t < 4000000000ull) {
+        time_t tt = (time_t)t;
+        struct tm tm;
+        if (gmtime_r(&tt, &tm)) strftime(when, sizeof(when), "%Y-%m-%d %H:%M UTC", &tm);
+    }
+    if (m) {
+        m += 10;
+        while (m < report + n && (*m == ' ' || *m == '\t')) ++m;
+        for (; m < report + n && k < 40; ++m) {
+            char c = *m >= 'A' && *m <= 'F' ? (char)(*m + 32) : *m;
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) break;
+            id[k++] = c;
+        }
+        id[k] = 0;
+    }
+    if (k == 40 && self_id[0] && !strcmp(id, self_id)) { snprintf(out, cap, "Written %s, by this SteamNX (%s)", when, STEAMNX_VERSION); return; }
+    for (i = 0; k == 40 && i < sizeof(builds_known) / sizeof(builds_known[0]); ++i)
+        if (!strcmp(id, builds_known[i].id)) { snprintf(out, cap, "Written %s, by SteamNX %s, an older version than this one (%s)", when, builds_known[i].version, STEAMNX_VERSION); return; }
+    snprintf(out, cap, "Written %s", when);
+}
+
 /* The last game SteamNX handed to Autorun (logshare.h). */
 static int read_played(const char *folder, char *exe, size_t cap, long long *mtime, long long *size)
 {
@@ -343,6 +399,18 @@ static char *setup_part(const char *folder, const char *root, const char *exe, i
             side(p, sizeof(p), exe, suffix[k]);
             if (p[0]) add_file(&t, "Beside the game", p, 8192);
         }
+        {
+            struct pe_info pi;
+            if (pe_info_read(exe, &pi))
+                addf(&t, "The game's program: %d-bit, linked for 0x%llx, image 0x%x, relocations %s%s%s, %s; entry 0x%x in %s%s%s\n",
+                     pi.machine, pi.image_base, pi.image_size, pi.relocs ? "listed" : "none", pi.relocs_stripped ? " (stripped)" : "",
+                     pi.dynamic_base ? ", may be moved" : "", pi.needs_low ? "needs the low 4 GB at that address" : "can be moved",
+                     pi.entry_rva, pi.entry_section[0] ? pi.entry_section : "no section", pi.entry_last ? " (the last section)" : "",
+                     pi.steam_wrapped ? ", wrapped by Steam's copy protection" : "");
+            else addf(&t, "The game's program: couldn't be read as a Windows program\n");
+            if (self_bits) addf(&t, "SteamNX's address space (Autorun gets the same): %d-bit\n", self_bits);
+            else addf(&t, "SteamNX's address space: unknown\n");
+        }
         if (slash && (size_t)(slash - exe) < sizeof(dir)) {
             memcpy(dir, exe, (size_t)(slash - exe));
             dir[slash - exe] = 0;
@@ -446,9 +514,12 @@ static int snapshot(const char *folder, const char *crash_dir, const char *autor
             logshare_crash_module(body, body_n, module, sizeof(module));
             owner = logshare_crash_owner(module);
             if (owner || since) {
-                addf(&t, "%s----- %s\nFrom: %s (%s)%s\n%.*s", sent ? "\n" : "", strrchr(logs[k].path, '/') + 1,
+                char detail[160];
+                logshare_crash_detail(strrchr(logs[k].path, '/') + 1, body, body_n, detail, sizeof(detail));
+                addf(&t, "%s----- %s\nFrom: %s (%s)%s\n%s\n%.*s", sent ? "\n" : "", strrchr(logs[k].path, '/') + 1,
                      owner == 1 ? "SteamNX" : owner == 2 ? "Autorun, the program that runs the games" : "another app",
-                     module[0] ? module : "no module name", since ? ", written since the last Play" : "", (int)body_n, body);
+                     module[0] ? module : "no module name", since ? ", written since the last Play" : ", from before the last Play",
+                     detail, (int)body_n, body);
                 if (owner && !S.view.crash_from) S.view.crash_from = owner;
                 if (owner) ours = 1;
                 ++sent;
