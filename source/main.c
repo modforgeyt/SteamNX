@@ -162,10 +162,15 @@ static const char *sign_in_error(unsigned int code)
     }
 }
 
-static const char *download_error(unsigned int code)
+static const char *download_error(unsigned int code, int shared)
 {
     if (code >= 2000 && code < 3000) return "The connection to Steam dropped. It retries by itself, or press A to resume.";
+    /* Steam's own refusal for a game lent through Steam Families: SteamNX
+     * doesn't get around it */
+    if (shared && (code == 1015 || code == 3005))
+        return "Steam won't give this family-shared game's files right now. Its owner may be playing it, or its maker doesn't allow sharing. Try again later.";
     switch (code) {
+    case 3005: return "Steam won't give this account the game's details.";
     case 1015: return "Steam says this account has no licence for these files.";
     case 3001: case 3002: return "Steam's information about this game is missing or invalid.";
     case 3004: return "No Steam download server could be used.";
@@ -2952,7 +2957,7 @@ int main(int argc, char **argv)
                     text(f_small, px + 24, y + 74, C_DIM, AL_LEFT, 0, "%s of %s", a, b);
                     text(f_small, px + pw - 24, y + 74, C_DIM, AL_RIGHT, 0, "%d%%", (int)(frac * 100));
                     if (dl.file[0] && active) text(f_tiny, px + 24, y + 110, C_FAINT, AL_LEFT, pw - 48, "%s", dl.file);
-                    if (stopped && dl.error != 3107) text_wrap(f_small, px + 24, y + 110, C_BAD, pw - 48, "%s", download_error(dl.error));
+                    if (stopped && dl.error != 3107) text_wrap(f_small, px + 24, y + 110, C_BAD, pw - 48, "%s", download_error(dl.error, game.shared));
                     else if (stopped) text(f_small, px + 24, y + 110, C_DIM, AL_LEFT, 0, "Paused. What's downloaded is kept.");
                 } else if (installed) {
                     int ny;
@@ -2975,7 +2980,8 @@ int main(int argc, char **argv)
                     spinner(px + 44, y + 18, 14);
                     text(f_big, px + 76, y, C_TEXT, AL_LEFT, 0, "Checking with Steam");
                 } else if (av.state == 3) {
-                    text_wrap(f_mid, px + 24, y, C_BAD, pw - 48, "Couldn't get this game's details from Steam (error %u).", av.error);
+                    if (av.error == 3005 || (game.shared && av.error == 1015)) text_wrap(f_mid, px + 24, y, C_BAD, pw - 48, "%s", download_error(av.error, game.shared));
+                    else text_wrap(f_mid, px + 24, y, C_BAD, pw - 48, "Couldn't get this game's details from Steam (error %u).", av.error);
                 } else if (!av.windows) {
                     text_wrap(f_mid, px + 24, y, C_WARN, pw - 48, "Steam has no Windows version of this game for your account. Autorun only runs Windows games.");
                 } else {

@@ -34,7 +34,7 @@ int steam_backend_app(struct steam_backend *b, uint32_t id,
   struct steam_wire_reader r, s;
   struct steam_wire_field f, v;
   uint64_t token = 0;
-  int n;
+  int n, denied = 0;
   b->error = 3001;
   steam_wire_uint(&w, 2, id);
   if (!raw(b, 8905, &w, &m) || m.type != 8906)
@@ -65,6 +65,24 @@ int steam_backend_app(struct steam_backend *b, uint32_t id,
         return 0;
       if (returned == id)
         token = t;
+    } else if (f.number == 4) {
+      /* app_denied_tokens: Steam won't give this account the app's details,
+       * as for a family-shared game it no longer lends (packed or single) */
+      if (f.type == 0 && f.integer == id) denied = 1;
+      else if (f.type == 2) {
+        s = (struct steam_wire_reader){f.data, f.size, 0, 0};
+        while (s.offset < s.size) {
+          uint64_t x = 0;
+          unsigned int shift = 0;
+          while (s.offset < s.size && shift < 64) {
+            unsigned char c = s.data[s.offset++];
+            x |= (uint64_t)(c & 0x7f) << shift;
+            shift += 7;
+            if (!(c & 0x80)) break;
+          }
+          if (x == id) denied = 1;
+        }
+      }
     }
   if (n < 0)
     return 0;
@@ -115,7 +133,7 @@ int steam_backend_app(struct steam_backend *b, uint32_t id,
         return 0;
       if (returned == id) {
         if (missing) {
-          b->error = 3002;
+          b->error = denied ? 3005 : 3002;
           return 0;
         }
         if (!kv || !steam_app_parse_arch(kv, size, id, b->language[0] ? b->language : "english", b->arch, out))

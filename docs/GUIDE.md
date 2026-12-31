@@ -493,3 +493,13 @@ bug fix raises the last one (1.0.0 to 1.0.1). A beta counts as older than the
 release with the same numbers (`v1.0.0-beta` < `v1.0.0` < `v1.0.1`).
 
 License: the code is LGPL-2.1-or-later (../LICENSE-LGPL-2.1); the repository is published under GPL-3.0 (../LICENSE). See ../NOTICE.md.
+
+## Steam Family games
+
+Games lent to you through Steam Families show in the library with a
+**Steam Family** chip. They download, update, play and sync cloud saves the
+same way as your own: Steam decides per game whether this account gets the
+files. When it refuses (the owner is playing it, or its maker doesn't allow
+sharing), the game page says so in plain words. SteamNX doesn't get around
+Steam's sharing limits. Steam leaves games it marks as not shareable out of
+the family list, so they don't show.

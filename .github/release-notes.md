@@ -3,4 +3,5 @@
 - Says before a download when a game has only a 64-bit version or is online only
 - Says before Play when a game can't start in Autorun here, and why
 - Warns about games with anti-cheat or that need Steam itself running
+- Says plainly when Steam won't give a family-shared game's files
 - Crash reports show their date and version
