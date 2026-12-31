@@ -1,0 +1,8 @@
+# Q3ArenaNX, the Switch build of ioquake3 that SteamNX carries for Quake III.
+# Read by tools/build-q3arenanx.sh. GPL-2.0; see NOTICE.md.
+repo=https://github.com/faithvoid/OpenArenaNX.git
+branch=q3a
+commit=d8614ac75a691140abe81c109c911f9061905f50
+# its build date, fixed, so the build is the same every time
+source_date_epoch=1687910400
+nro_sha256=a17eceb36af896d480bbf926f2b3c35a746d9c8f2800ea4ccec8d524e6ceb6f0

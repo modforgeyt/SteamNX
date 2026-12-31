@@ -1,4 +1,4 @@
+- Quake III Arena now plays with Q3ArenaNX, a Switch port of its engine (by faithvoid)
 - Says before Play when a game can't start in Autorun here, and why
-- Starts such games through Autorun's 32-bit forwarder if you made one
 - Warns when a game needs Steam itself running
 - Crash reports show their date and version

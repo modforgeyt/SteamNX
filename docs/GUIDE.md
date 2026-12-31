@@ -270,18 +270,25 @@ SteamNX reads the game's program before Play, with the same rule Autorun uses:
   wrapped by Steam's own copy protection, which starts only with the Steam
   client running. SteamNX says so before Play; it doesn't get around it.
 
-## First test: Quake III Arena (AppID 2200)
+## Quake III Arena (AppID 2200): Q3ArenaNX
 
-1. Press R for Not installed, pick Quake III Arena, press A, then Install
-   (the game page shows the exact size).
-2. When it says Ready to play, choose Play. On first launch the app writes
-   `quake3.args.txt` next to `quake3.exe` with a 720p full-screen preset
-   (`+set r_mode -1 +set r_customwidth 1280 +set r_customheight 720 +set r_fullscreen 1`),
-   only if you have no launch options yet. Change it in Properties.
-3. If the original `quake3.exe` won't start, a fallback is Quake3e (a
-   maintained version of the same engine) with your own Steam game files:
-   https://github.com/ec-/Quake3e/releases (Windows x86 build into the same
-   folder, then pick it in Properties > Choose the program to start).
+Steam's `quake3.exe` can't start in Autorun here (it needs the low 4 GB of
+memory, and it looks wrapped by Steam's copy protection). So SteamNX starts
+Quake III with **Q3ArenaNX**, faithvoid's Switch build of the ioquake3 engine,
+on the Steam copy's own `baseq3` files (`pak0.pk3` to `pak8.pk3`).
+
+1. Install Quake III Arena from the library as usual.
+2. Choose Play. SteamNX copies Q3ArenaNX, which it carries, to
+   `sdmc:/switch/SteamNX/engines/Q3ArenaNX.nro` (again only when it changed),
+   closes, and starts it on the game's folder.
+3. Its settings, saves and console log are in `sdmc:/switch/SteamNX/q3arenanx/`,
+   so neither a SteamNX update nor verifying the game touches them.
+4. Start SteamNX by holding R on a game: Q3ArenaNX needs full memory.
+5. Quitting the game goes back to the Homebrew Menu.
+6. Crash logs sends Q3ArenaNX's console log as `game-log.txt`.
+
+Fan-made and not tested on a real Switch by us. Its controls are in its own
+README (https://github.com/faithvoid/OpenArenaNX/tree/q3a).
 
 Please report: did the QR sign-in work, did the library load, how fast was
 the download, did Quake III reach its menu, and any error number shown.

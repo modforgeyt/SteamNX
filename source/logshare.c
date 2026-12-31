@@ -276,12 +276,14 @@ void logshare_crash_detail(const char *file, const char *report, size_t n, char 
 }
 
 /* The last game SteamNX handed to Autorun (logshare.h). */
+static char played_engine_log[600];
 static int read_played(const char *folder, char *exe, size_t cap, long long *mtime, long long *size)
 {
     char p[600], line[600];
     FILE *f;
     int got = 0;
     exe[0] = 0;
+    played_engine_log[0] = 0;
     *mtime = *size = -1;
     if ((size_t)snprintf(p, sizeof(p), "%s/last-played.txt", folder) >= sizeof(p) || !(f = fopen(p, "r"))) return 0;
     while (fgets(line, sizeof(line), f)) {
@@ -289,6 +291,7 @@ static int read_played(const char *folder, char *exe, size_t cap, long long *mti
         if (!strncmp(line, "exe=", 4) && strlen(line + 4) < cap) { strcpy(exe, line + 4); got = 1; }
         else if (!strncmp(line, "log-mtime=", 10)) *mtime = strtoll(line + 10, NULL, 10);
         else if (!strncmp(line, "log-size=", 9)) *size = strtoll(line + 9, NULL, 10);
+        else if (!strncmp(line, "engine-log=", 11) && strlen(line + 11) < sizeof(played_engine_log)) strcpy(played_engine_log, line + 11);
     }
     fclose(f);
     return got && exe[0];
@@ -458,6 +461,13 @@ static int snapshot(const char *folder, const char *crash_dir, const char *autor
     if (root[0]) S.file[F_SETUP] = setup_part(folder, root, exe, played, &S.size[F_SETUP]);
     if (!played)
         S.file[F_GAME] = with_head("No game has been started from SteamNX yet.\n", NULL, 0, &S.size[F_GAME]);
+    else if (played_engine_log[0]) {
+        /* a game SteamNX started with its own engine build, not through Autorun */
+        body = load_part(played_engine_log, &body_n, 1);
+        snprintf(head, sizeof(head), "Last game started from SteamNX: %s, with Q3ArenaNX\n%s\n\n", exe,
+                 body ? "Q3ArenaNX's console log (end of it):" : "No console log from Q3ArenaNX: it didn't get as far as writing one.");
+        S.file[F_GAME] = with_head(head, body, body_n, &S.size[F_GAME]);
+    }
     else if (!autorun_dir || !game_log(autorun_dir, exe, glog, sizeof(glog), base, sizeof(base))) {
         snprintf(head, sizeof(head), "Last game started from SteamNX: %s\nNo log named %s.log in switch/wine/logs. Autorun writes it "
                  "just before a game starts, so the game never got that far.\n", exe, base[0] ? base : "?");

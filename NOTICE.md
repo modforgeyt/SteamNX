@@ -62,3 +62,19 @@ of this app. The posts in `screenshots/` are made-up sample text.
 
 This software is based in part on the work of the Independent JPEG Group
 (libjpeg, used through SDL2_image to read cover pictures).
+
+## Programs SteamNX carries
+
+- **Q3ArenaNX** by faithvoid, the Switch build of the **ioquake3** engine
+  (the ioquake3 team, on id Software's Quake III Arena source, with code from
+  fgsfdsfgs's ioquake3-nx), https://github.com/faithvoid/OpenArenaNX, branch
+  `q3a`, commit d8614ac75a691140abe81c109c911f9061905f50 (2023-06-28),
+  GPL-2.0 (its COPYING.txt). SteamNX's publish workflow builds it from that
+  commit (`tools/build-q3arenanx.sh`, pin in `third_party/q3arenanx/PIN.txt`)
+  and carries it unchanged as a separate program in SteamNX.nro's RomFS, which
+  copies it to `sdmc:/switch/SteamNX/engines/` and starts it for Quake III.
+  Its complete source is attached to every SteamNX release as
+  `Q3ArenaNX-source-<commit>.tar.gz`, and is at the link above. It is not part
+  of SteamNX's own code and keeps its own license.
+- No game files from id Software or anyone else are in this repository or its
+  releases: Q3ArenaNX plays the `baseq3` files of the player's own Steam copy.

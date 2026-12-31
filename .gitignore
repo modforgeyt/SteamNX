@@ -13,3 +13,5 @@ build/
 .DS_Store
 *.swp
 *~
+# the engine tools/build-q3arenanx.sh builds
+romfs/engines/*.nro

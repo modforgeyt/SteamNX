@@ -46,6 +46,11 @@ jobs:
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" > /dev/null 2>&1; then echo "::error::Tag ${tag} already exists"; exit 1; fi
           if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then echo "::error::Release ${tag} already exists"; exit 1; fi
 
+      - name: Build Q3ArenaNX from its pinned source
+        run: |
+          set -eu
+          sh tools/build-q3arenanx.sh
+
       - name: Build
         run: |
           set -eu
@@ -76,6 +81,6 @@ jobs:
         run: |
           set -eu
           v="${{ steps.v.outputs.version }}"
-          gh release create "v${v}" SteamNX.nro "SteamNX-${v}.zip" \
+          gh release create "v${v}" SteamNX.nro "SteamNX-${v}.zip" build/Q3ArenaNX-source-*.tar.gz \
             --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
             --title "SteamNX ${v}" --notes-file .github/release-notes.md --latest
