@@ -51,6 +51,16 @@ jobs:
           set -eu
           sh tools/build-q3arenanx.sh
 
+      - name: Build Butterscotch from its pinned source
+        run: |
+          set -eu
+          sh tools/build-butterscotch.sh
+
+      - name: Collect the sources of the LGPL and GPL libraries the engines use
+        run: |
+          set -eu
+          sh tools/build-library-sources.sh
+
       - name: Build
         run: |
           set -eu
@@ -82,5 +92,6 @@ jobs:
           set -eu
           v="${{ steps.v.outputs.version }}"
           gh release create "v${v}" SteamNX.nro "SteamNX-${v}.zip" build/Q3ArenaNX-source-*.tar.gz \
+            build/Butterscotch-source-*.tar.gz build/Library-sources.tar.gz \
             --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
             --title "SteamNX ${v}" --notes-file .github/release-notes.md --latest

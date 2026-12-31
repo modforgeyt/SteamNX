@@ -551,30 +551,60 @@ static int forwarder_handover(const char *exe, char *why, size_t whylen)
     return 1;
 }
 
-/* Quake III through Q3ArenaNX, a Switch build of the ioquake3 engine that
- * SteamNX carries in its RomFS (see NOTICE.md), on the Steam copy's own
- * baseq3 files. Its settings and saves go to their own folder, so neither a
- * SteamNX update nor a verify of the game touches them. */
-#define Q3ENGINE_DIR "sdmc:/switch/SteamNX/engines"
-#define Q3ENGINE_NRO Q3ENGINE_DIR "/Q3ArenaNX.nro"
+/* Quake III through Q3ArenaNX, a Switch build of the ioquake3 engine, on the
+ * Steam copy's own baseq3 files; its settings and saves go to their own
+ * folder. Undertale and Deltarune through Butterscotch, an open GameMaker
+ * runner, on the game's own data.win; its saves go where the Windows game
+ * keeps them. Neither a SteamNX update nor a verify touches either. */
+#define ENGINE_DIR "sdmc:/switch/SteamNX/engines"
 #define Q3ENGINE_HOME "sdmc:/switch/SteamNX/q3arenanx"
-#define Q3ENGINE_ROMFS "romfs:/engines/Q3ArenaNX.nro"
+#define BS_SAVES ROOT "/drive_c/users/steamuser/AppData/Local"
+#define BS_LOGS "sdmc:/switch/SteamNX/butterscotch"
+#define UNDERTALE_APP 391540u
+#define DELTARUNE_APP 1671210u
+
+/* The engines SteamNX carries in its RomFS (see NOTICE.md), each started on
+ * the Steam copy's own files in place of Autorun. */
+enum { ENG_NONE, ENG_Q3, ENG_BS };
+static const struct engine {
+    const char *name, *file, *chip, *about;
+    uint32_t apps[2];
+    const char *saves[2]; /* GameMaker's save folder name, per app */
+} engines[] = {
+    [ENG_Q3] = {"Q3ArenaNX", "Q3ArenaNX.nro", "Starts with Q3ArenaNX",
+                "Starts with Q3ArenaNX, a Switch build of the Quake III engine, on this game's own files.", {QUAKE3_APP, 0}, {NULL, NULL}},
+    [ENG_BS] = {"Butterscotch", "Butterscotch.nro", "Starts with Butterscotch",
+                "Starts with Butterscotch, an open GameMaker runner for the Switch, on this game's own files. Fan-made.",
+                {UNDERTALE_APP, DELTARUNE_APP}, {"UNDERTALE", "DELTARUNE"}},
+};
+
+static int engine_of(uint32_t app)
+{
+    int e, i;
+    for (e = ENG_Q3; e <= ENG_BS; ++e)
+        for (i = 0; i < 2; ++i) if (app && engines[e].apps[i] == app) return e;
+    return ENG_NONE;
+}
 
 /* The engine is on the card as SteamNX carries it: copied there when it is
  * missing or differs. 1 when it is ready, 0 with a reason. */
-static int q3engine_ready(char *why, size_t whylen)
+static int engine_ready(int e, char *why, size_t whylen)
 {
 #ifdef __SWITCH__
     FILE *a = NULL, *b = NULL;
     static unsigned char x[65536], y[65536];
+    char from[96], to[128], tmp[136];
     int same = 1, ok = 0, mounted = R_SUCCEEDED(romfsInit());
     size_t n, m;
-    if (!mounted || !(a = fopen(Q3ENGINE_ROMFS, "rb"))) {
-        snprintf(why, whylen, "This SteamNX doesn't carry Q3ArenaNX.");
+    snprintf(from, sizeof(from), "romfs:/engines/%s", engines[e].file);
+    snprintf(to, sizeof(to), ENGINE_DIR "/%s", engines[e].file);
+    snprintf(tmp, sizeof(tmp), "%s.new", to);
+    if (!mounted || !(a = fopen(from, "rb"))) {
+        snprintf(why, whylen, "This SteamNX doesn't carry %s.", engines[e].name);
         if (mounted) romfsExit();
         return 0;
     }
-    if ((b = fopen(Q3ENGINE_NRO, "rb"))) {
+    if ((b = fopen(to, "rb"))) {
         do {
             n = fread(x, 1, sizeof(x), a);
             m = fread(y, 1, sizeof(y), b);
@@ -585,63 +615,99 @@ static int q3engine_ready(char *why, size_t whylen)
     if (same) ok = 1;
     else {
         mkdir("sdmc:/switch/SteamNX", 0777);
-        mkdir(Q3ENGINE_DIR, 0777);
+        mkdir(ENGINE_DIR, 0777);
         rewind(a);
-        if ((b = fopen(Q3ENGINE_NRO ".new", "wb"))) {
+        if ((b = fopen(tmp, "wb"))) {
             ok = 1;
             while (ok && (n = fread(x, 1, sizeof(x), a)) > 0) ok = fwrite(x, 1, n, b) == n;
             ok = !ferror(a) && !fclose(b) && ok;
-            if (ok) { remove(Q3ENGINE_NRO); ok = !rename(Q3ENGINE_NRO ".new", Q3ENGINE_NRO); }
-            if (!ok) remove(Q3ENGINE_NRO ".new");
+            if (ok) { remove(to); ok = !rename(tmp, to); }
+            if (!ok) remove(tmp);
         }
-        if (!ok) snprintf(why, whylen, "Couldn't copy Q3ArenaNX to the SD card.");
-        else steplog("launch: Q3ArenaNX copied to the SD card");
+        if (!ok) snprintf(why, whylen, "Couldn't copy %s to the SD card.", engines[e].name);
+        else steplog("launch: %s copied to the SD card", engines[e].name);
     }
     fclose(a);
     romfsExit();
     return ok;
 #else
-    snprintf(why, whylen, "The desktop preview has no Q3ArenaNX.");
+    snprintf(why, whylen, "The desktop preview has no %s.", engines[e].name);
     return 0;
 #endif
 }
-static int q3engine_carried(void)
+/* The engine that starts this game, if SteamNX carries it; ENG_NONE if not. */
+static int engine_carried(uint32_t app)
 {
+    int e = engine_of(app);
 #ifdef __SWITCH__
+    char p[96];
     int there = 0;
-    if (R_SUCCEEDED(romfsInit())) { there = is_file(Q3ENGINE_ROMFS); romfsExit(); }
-    return there;
+    if (!e) return ENG_NONE;
+    snprintf(p, sizeof(p), "romfs:/engines/%s", engines[e].file);
+    if (R_SUCCEEDED(romfsInit())) { there = is_file(p); romfsExit(); }
+    return there ? e : ENG_NONE;
 #else
-    return 0;
+    (void)e;
+    return ENG_NONE;
 #endif
 }
 
-/* Hands the game folder to Q3ArenaNX. 1 when this app should now exit. */
-static int q3engine_launch(const char *exe, char *why, size_t whylen)
+static int argv_safe(const char *s) { return !strchr(s, '"'); }
+
+/* Hands the game's files to its engine. 1 when this app should now exit. */
+static int engine_launch(int e, uint32_t app, const char *exe, char *why, size_t whylen)
 {
-    char dir[512], p[600], argv[1400];
+    char dir[512], p[600], argv[1600], nro[128], extra[160] = "";
     const char *slash = strrchr(exe, '/');
     FILE *f;
-    if (!slash || (size_t)(slash - exe) >= sizeof(dir) || strchr(exe, '"')) { snprintf(why, whylen, "The game's folder is in an unsupported place."); return 0; }
+    int i;
+    if (!slash || (size_t)(slash - exe) >= sizeof(dir) || !argv_safe(exe)) { snprintf(why, whylen, "The game's folder is in an unsupported place."); return 0; }
     memcpy(dir, exe, (size_t)(slash - exe));
     dir[slash - exe] = 0;
-    snprintf(p, sizeof(p), "%s/baseq3/pak0.pk3", dir);
-    if (!is_file(p)) { snprintf(why, whylen, "Quake III's baseq3/pak0.pk3 isn't in the game's folder. Verify the game in Properties."); return 0; }
-    if (!full_memory()) { snprintf(why, whylen, "Q3ArenaNX needs full memory: start SteamNX by holding R on a game."); return 0; }
+    if (e == ENG_BS) {
+        /* GameMaker's data.win is in the game's own folder, next to its
+         * program: the chapter selector's, for Deltarune */
+        char top[512];
+        if (steam_storage_directory(ROOT, app, top) && argv_safe(top)) {
+            snprintf(p, sizeof(p), "%s/data.win", top);
+            if (is_file(p)) snprintf(dir, sizeof(dir), "%s", top);
+        }
+        snprintf(p, sizeof(p), "%s/data.win", dir);
+        if (!is_file(p)) { snprintf(why, whylen, "The game's data.win isn't in its folder. Verify the game in Properties."); return 0; }
+    } else {
+        snprintf(p, sizeof(p), "%s/baseq3/pak0.pk3", dir);
+        if (!is_file(p)) { snprintf(why, whylen, "Quake III's baseq3/pak0.pk3 isn't in the game's folder. Verify the game in Properties."); return 0; }
+    }
+    if (!full_memory()) { snprintf(why, whylen, "%s needs full memory: start SteamNX by holding R on a game.", engines[e].name); return 0; }
     if (!envHasNextLoad()) { snprintf(why, whylen, "This loader can't start another program. Open the app from the Homebrew Menu."); return 0; }
-    if (!q3engine_ready(why, whylen)) return 0;
-    mkdir(Q3ENGINE_HOME, 0777);
-    /* ioquake3 joins its arguments, quoting the ones with spaces */
-    if ((size_t)snprintf(argv, sizeof(argv), "\"%s\" +set fs_basepath \"%s\" +set fs_homepath \"%s\" +set logfile 2",
-                         Q3ENGINE_NRO, dir, Q3ENGINE_HOME) >= sizeof(argv) || R_FAILED(envSetNextLoad(Q3ENGINE_NRO, argv))) {
-        snprintf(why, whylen, "Couldn't hand the game to Q3ArenaNX.");
+    if (!engine_ready(e, why, whylen)) return 0;
+    snprintf(nro, sizeof(nro), ENGINE_DIR "/%s", engines[e].file);
+    if (e == ENG_BS) {
+        /* saves where the Windows game keeps them (%LOCALAPPDATA%\<name>), so
+         * Steam Cloud and a later start through Autorun find the same ones */
+        char saves[600];
+        const char *name = engines[e].saves[engines[e].apps[1] == app];
+        snprintf(saves, sizeof(saves), BS_SAVES "/%s", name);
+        mkdir(ROOT "/drive_c", 0777); mkdir(ROOT "/drive_c/users", 0777); mkdir(ROOT "/drive_c/users/steamuser", 0777);
+        mkdir(ROOT "/drive_c/users/steamuser/AppData", 0777); mkdir(BS_SAVES, 0777); mkdir(saves, 0777);
+        mkdir("sdmc:/switch/SteamNX", 0777); mkdir(BS_LOGS, 0777);
+        snprintf(extra, sizeof(extra), BS_LOGS "/%u-log.txt", (unsigned)app);
+        i = snprintf(argv, sizeof(argv), "\"%s\" \"%s\" \"%s\" \"%s\"", nro, p, saves, extra);
+    } else {
+        mkdir(Q3ENGINE_HOME, 0777);
+        snprintf(extra, sizeof(extra), Q3ENGINE_HOME "/baseq3/qconsole.log");
+        /* ioquake3 joins its arguments, quoting the ones with spaces */
+        i = snprintf(argv, sizeof(argv), "\"%s\" +set fs_basepath \"%s\" +set fs_homepath \"%s\" +set logfile 2", nro, dir, Q3ENGINE_HOME);
+    }
+    if (i < 0 || (size_t)i >= sizeof(argv) || R_FAILED(envSetNextLoad(nro, argv))) {
+        snprintf(why, whylen, "Couldn't hand the game to %s.", engines[e].name);
         return 0;
     }
     if ((f = fopen("sdmc:/switch/SteamNX/last-played.txt", "w"))) {
-        fprintf(f, "exe=%s\nengine=Q3ArenaNX\nengine-log=" Q3ENGINE_HOME "/baseq3/qconsole.log\n", exe);
+        fprintf(f, "exe=%s\nengine=%s\nengine-log=%s\n", exe, engines[e].name, extra);
         fclose(f);
     }
-    steplog("launch: handing over to Q3ArenaNX");
+    steplog("launch: handing over to %s", engines[e].name);
     return 1;
 }
 
@@ -1276,7 +1342,7 @@ int main(int argc, char **argv)
     char dlg_title[96] = "", dlg_msg[640] = "";
     u64 dlg_fwd = 0, l_forwarder = 0;
     int dlg_low = 0; /* the download asked about also needs more space than is free */
-    int l_engine = 0; /* this Play goes to Q3ArenaNX */
+    int l_engine = 0; /* this Play goes to a carried engine (ENG_...) */
     /* Crash logs: shown first after a run that didn't close normally, and
      * before sign-in then, since the crash came after it. */
     int crashed = 0, root_set = 0, lg_started = 0;
@@ -1733,7 +1799,7 @@ int main(int argc, char **argv)
                     play_app = app;
                     play_back = S_OFFLINE;
                     l_forwarder = 0;
-                    l_engine = app == QUAKE3_APP && q3engine_carried();
+                    l_engine = engine_carried(app);
                     if (l_engine) want_play = 1;
                     else if ((pp = play_problem(exe, inst[off_sel].name, dlg_title, sizeof(dlg_title), dlg_msg, sizeof(dlg_msg), &dlg_fwd)))
                         { confirm = pp == 1 ? C_FORWARDER32 : pp == 2 ? C_INFO : C_STEAM_DRM; back = S_OFFLINE; screen = S_CONFIRM; dlg_sel = pp == 2; }
@@ -2395,14 +2461,14 @@ int main(int argc, char **argv)
                     if (got == 2) snprintf(l_note, sizeof(l_note), "Big game: SteamNX set low settings to help it run. You can change them in Properties, Performance.");
                     if (perf_sync_box64(launch_exe)) steplog("perf: Box64 options file updated for app %u", (unsigned)play_app);
                     /* what would send the game straight to Autorun's menu */
-                    if (l_engine) ; /* Q3ArenaNX doesn't use Autorun */
+                    if (l_engine) ; /* the carried engines don't use Autorun */
                     else if (kind != AUTORUN_NONE && !autorun_ready(ROOT, machine == 64 ? 64 : 32, kind, perf_uses_box64(launch_exe), why, sizeof(why)))
                         steplog("launch: Autorun not ready");
                     else if (autorun_components_pending(ROOT) && !l_note[0])
                         snprintf(l_note, sizeof(l_note), "Autorun sets up its Windows components once first, then starts the game by itself.");
                 }
                 if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
-                else if (!why[0] && (l_engine ? q3engine_launch(launch_exe, why, sizeof(why)) :
+                else if (!why[0] && (l_engine ? engine_launch(l_engine, play_app, launch_exe, why, sizeof(why)) :
                                      l_forwarder ? forwarder_handover(launch_exe, why, sizeof(why)) : launch(launch_exe, why, sizeof(why)))) {
                     steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
                     recent_add(play_app);
@@ -2917,7 +2983,7 @@ int main(int argc, char **argv)
                 x += chip(x, 178 + oy, installed ? "Installed" : active ? "Downloading" : (stopped || partial) ? "Paused" : "Not installed",
                           installed ? C_GOOD : active ? C_ACCENT : (stopped || partial) ? C_WARN : C_DIM) + 10;
                 if (game.shared) x += chip(x, 178 + oy, "Steam Family", C_DIM) + 10;
-                chip(x, 178 + oy, game.app_id == QUAKE3_APP ? "Starts with Q3ArenaNX" : "Starts with Autorun", C_ACCENT);
+                chip(x, 178 + oy, engine_of(game.app_id) ? engines[engine_of(game.app_id)].chip : "Starts with Autorun", C_ACCENT);
 
                 /* numbers */
                 human(freeb, b);
@@ -2970,7 +3036,7 @@ int main(int argc, char **argv)
                     reqs_notes(game.app_id, px + 24, &ny, pw - 48);
                     if (!runtime) note(px + 24, &ny, C_BAD, pw - 48, "Autorun isn't installed yet. Press Play to set it up.");
                     if (!full_memory()) note(px + 24, &ny, C_WARN, pw - 48, "Applet mode gives games less memory. Open this app by holding R while starting a game.");
-                    if (ny == y + 72) note(px + 24, &ny, C_GOOD, pw - 48, game.app_id == QUAKE3_APP ? "Starts with Q3ArenaNX, a Switch build of the Quake III engine, on this game's own files." : "Starts through Autorun.");
+                    if (ny == y + 72) note(px + 24, &ny, C_GOOD, pw - 48, engine_of(game.app_id) ? engines[engine_of(game.app_id)].about : "Starts through Autorun.");
                 } else if (partial) {
                     text(f_big, px + 24, y, C_WARN, AL_LEFT, 0, "Partly downloaded");
                     text_wrap(f_small, px + 24, y + 46, C_DIM, pw - 48, "Choose Resume download to carry on. What's already downloaded is kept and checked.");
@@ -3082,7 +3148,7 @@ int main(int argc, char **argv)
                             play_app = game.app_id;
                             play_back = S_GAME;
                             l_forwarder = 0;
-                            l_engine = game.app_id == QUAKE3_APP && q3engine_carried();
+                            l_engine = engine_carried(game.app_id);
                             if (l_engine) want_play = 1;
                             else if ((pp = play_problem(exe, game.name, dlg_title, sizeof(dlg_title), dlg_msg, sizeof(dlg_msg), &dlg_fwd)))
                                 { confirm = pp == 1 ? C_FORWARDER32 : pp == 2 ? C_INFO : C_STEAM_DRM; back = S_GAME; screen = S_CONFIRM; dlg_sel = pp == 2; }

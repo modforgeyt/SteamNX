@@ -1,0 +1,11 @@
+# Sources of the devkitPro libraries under the LGPL or GPL that the engines
+# SteamNX carries link in: OpenAL Soft (LGPL, both engines) and libmad (GPL,
+# Q3ArenaNX). Read by tools/build-library-sources.sh.
+openal_repo=https://github.com/kcat/openal-soft.git
+openal_commit=ae4eacf147e2c2340cc4e02a790df04c793ed0a9
+libmad_url=https://sourceforge.net/projects/mad/files/libmad/0.15.1b/libmad-0.15.1b.tar.gz
+libmad_sha256=bbfac3ed6bfbc2823d3775ebb931087371e142bb0e9bb1bee51a76a6e0078690
+# devkitPro's build recipes and patches for them
+devkitpro_repo=https://github.com/devkitPro/pacman-packages.git
+devkitpro_commit=03d0d7cc1d81b1a544f00b04fc748f0b8474d107
+source_date_epoch=1767225600

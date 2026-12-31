@@ -16,7 +16,7 @@ Download your own Steam games on a modded Nintendo Switch and play them through 
 - Steam Cloud saves for games that use Auto-Cloud
 - Speed presets for each game, with low settings set by themselves for big games
 - A loading screen after Play
-- Quake III Arena with Q3ArenaNX, a Switch build of its engine, on your Steam copy's files
+- Quake III Arena with Q3ArenaNX, and Undertale and Deltarune with Butterscotch, on your Steam copy's files
 - Steam friends and chat
 - Updates itself from GitHub
 

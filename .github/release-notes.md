@@ -1,7 +1,3 @@
-- Quake III Arena now plays with Q3ArenaNX, a Switch port of its engine (by faithvoid)
-- Downloads games in their 32-bit version, the one Autorun runs
-- Says before a download when a game has only a 64-bit version or is online only
-- Says before Play when a game can't start in Autorun here, and why
-- Warns about games with anti-cheat or that need Steam itself running
-- Says plainly when Steam won't give a family-shared game's files
-- Crash reports show their date and version
+- Undertale and Deltarune now play with Butterscotch, an open GameMaker runner (by MrPowerGamerBR and contributors)
+- Their saves are kept where the Windows game keeps them
+- The sources of the libraries both engines use now come with each release

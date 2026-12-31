@@ -76,5 +76,25 @@ This software is based in part on the work of the Independent JPEG Group
   Its complete source is attached to every SteamNX release as
   `Q3ArenaNX-source-<commit>.tar.gz`, and is at the link above. It is not part
   of SteamNX's own code and keeps its own license.
-- No game files from id Software or anyone else are in this repository or its
-  releases: Q3ArenaNX plays the `baseq3` files of the player's own Steam copy.
+- **Butterscotch** by MrPowerGamerBR and the Butterscotch contributors, an
+  open re-implementation of the GameMaker: Studio runner,
+  https://github.com/ButterscotchRunner/Butterscotch, commit
+  cc6446dab1e79335e31cb9f6e8651d5e6f017bcd, AGPL-3.0 (its LICENSE). SteamNX's
+  publish workflow builds it from that commit with one small change of
+  SteamNX's, `third_party/butterscotch/steamnx-args.patch` (it takes the
+  game's data.win, its save folder and a log file as arguments), without its
+  video player (`tools/build-butterscotch.sh`, pin in
+  `third_party/butterscotch/PIN.txt`), and carries it as a separate program in
+  SteamNX.nro's RomFS for Undertale and Deltarune. Its complete source as
+  built, the change included, is attached to every SteamNX release as
+  `Butterscotch-source-<commit>.tar.gz`. It keeps its own license, and so does
+  SteamNX's change to it.
+- Both engines are linked with libraries from devkitPro's Switch portlibs:
+  OpenAL Soft (LGPL-2.0-or-later, both), libmad (GPL-2.0-or-later,
+  Q3ArenaNX), SDL2 (zlib), Mesa and libdrm_nouveau (MIT), and for Q3ArenaNX
+  libcurl, Mbed TLS, libjpeg-turbo, libogg, libvorbis and zlib. The source of
+  the LGPL and GPL ones, with devkitPro's recipes and patches, is attached to
+  every release as `Library-sources.tar.gz` (`tools/build-library-sources.sh`).
+- No game files from id Software, Toby Fox or anyone else are in this
+  repository or its releases: the engines play the files of the player's own
+  Steam copy.

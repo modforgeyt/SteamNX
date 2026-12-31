@@ -303,6 +303,29 @@ account with the game's maker, and **online only** (Steam lists online play
 and no single-player, as with Among Us). Online games usually sign in through
 the Steam client, which can't run here.
 
+## Undertale (391540) and Deltarune (1671210): Butterscotch
+
+SteamNX starts Undertale and Deltarune with **Butterscotch**, an open,
+fan-made GameMaker runner with a Switch build, on the Steam copy's own
+`data.win`. For Deltarune that is the chapter selector, which hands over to
+each chapter's own `data.win` as the Windows game does.
+
+1. Install the game from the library as usual, then choose Play.
+2. SteamNX copies Butterscotch, which it carries, to
+   `sdmc:/switch/SteamNX/engines/Butterscotch.nro` (again only when it
+   changed), closes, and starts it on the game's files.
+3. Saves go where the Windows game keeps them,
+   `sdmc:/switch/wine/drive_c/users/steamuser/AppData/Local/UNDERTALE` (or
+   `DELTARUNE`), so Steam Cloud, if the game uses it, and Autorun see the same
+   saves. Verifying the game doesn't touch them.
+4. Start SteamNX by holding R on a game: Butterscotch needs full memory.
+5. Crash logs sends Butterscotch's log (`sdmc:/switch/SteamNX/butterscotch/<app>-log.txt`)
+   as `game-log.txt`.
+
+Butterscotch is still being worked on and may have quirks that the original
+runner doesn't. It is built without its video player. Not tested on a real
+Switch by us.
+
 ## Quake III Arena (AppID 2200): Q3ArenaNX
 
 Steam's `quake3.exe` can't start in Autorun here (it needs the low 4 GB of

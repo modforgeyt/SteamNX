@@ -1,0 +1,7 @@
+# Butterscotch, the open GameMaker runner that SteamNX carries for Undertale
+# and Deltarune. Read by tools/build-butterscotch.sh. AGPL-3.0; see NOTICE.md.
+repo=https://github.com/ButterscotchRunner/Butterscotch.git
+commit=cc6446dab1e79335e31cb9f6e8651d5e6f017bcd
+# fixed, so the build is the same every time
+source_date_epoch=1767225600
+nro_sha256=e7a8557c71f808898d0003085f9eaef332080f2d3ee09c3cba6d760170d2171c
