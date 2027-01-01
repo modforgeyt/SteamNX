@@ -95,6 +95,14 @@ This software is based in part on the work of the Independent JPEG Group
   libcurl, Mbed TLS, libjpeg-turbo, libogg, libvorbis and zlib. The source of
   the LGPL and GPL ones, with devkitPro's recipes and patches, is attached to
   every release as `Library-sources.tar.gz` (`tools/build-library-sources.sh`).
+- **Fan-made ports SteamNX can download** (see `docs/PORTS.md`): Fallout
+  Community Edition and Fallout 2 Community Edition by ryandeering (on
+  alexbatalov's fallout1-ce and fallout2-ce; Sustainable Use License), and
+  PvZ-Portable by wszqkzqk with its Switch build by HayatoG (LGPL-3.0).
+  SteamNX carries none of them; on the player's press it downloads the file
+  from the author's own GitHub release. It also starts SVPC-NX by zxkzxx,
+  Buckshot Roulette NX by HolyJoey and OpenBonk NX by falk once the player has
+  made them by their own steps.
 - No game files from id Software, Toby Fox or anyone else are in this
   repository or its releases: the engines play the files of the player's own
   Steam copy.

@@ -1,3 +1,3 @@
-- Undertale and Deltarune now play with Butterscotch, an open GameMaker runner (by MrPowerGamerBR and contributors)
-- Their saves are kept where the Windows game keeps them
-- The sources of the libraries both engines use now come with each release
+- Fan-made Switch ports for Fallout, Fallout 2 and Plants vs. Zombies: the Fan-made port button downloads each from its author's GitHub release, checks it and starts it on your Steam copy's files
+- Stardew Valley, Buckshot Roulette and Megabonk: the same button starts their port once you've made it on a computer, and says what that step is until then
+- The full list, the authors and what was left out are in docs/PORTS.md

@@ -326,6 +326,16 @@ Butterscotch is still being worked on and may have quirks that the original
 runner doesn't. It is built without its video player. Not tested on a real
 Switch by us.
 
+## Fan-made ports
+
+Fallout, Fallout 2 and Plants vs. Zombies have a **Fan-made port** button
+next to Play: it downloads that port from its author's GitHub release, checks
+it, and starts it on the game's own files. Stardew Valley, Buckshot Roulette
+and Megabonk get the same button, which starts their port once it was made on
+a computer by its own steps. The list, the authors, and what was left out and
+why are in [PORTS.md](PORTS.md). Start SteamNX by holding R on a game: the
+ports need full memory.
+
 ## Quake III Arena (AppID 2200): Q3ArenaNX
 
 Steam's `quake3.exe` can't start in Autorun here (it needs the low 4 GB of

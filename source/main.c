@@ -32,6 +32,8 @@
 #include "autorun_setup.h"
 #include "autorun_env.h"
 #include "pe_scan.h"
+#include "ports.h"
+#include "ports_fetch.h"
 #include "perf.h"
 #include "logshare.h"
 #include "covers.h"
@@ -711,6 +713,34 @@ static int engine_launch(int e, uint32_t app, const char *exe, char *why, size_t
     return 1;
 }
 
+/* Starts a fan-made port (ports.c) on the game's own files. 1 when this app
+ * should now exit. */
+static int port_launch(const struct port *pt, uint32_t app, const char *exe, const char *nro, char *why, size_t whylen)
+{
+    char gdir[512] = "", args[1600];
+    FILE *f;
+    if (!steam_storage_directory(ROOT, app, gdir)) { snprintf(why, whylen, "The game isn't installed."); return 0; }
+    if (!port_file_ok(pt, nro)) { snprintf(why, whylen, "%s isn't on the SD card.", pt->name); return 0; }
+    if (!full_memory()) { snprintf(why, whylen, "%s needs full memory: start SteamNX by holding R on a game.", pt->name); return 0; }
+    if (!envHasNextLoad()) { snprintf(why, whylen, "This loader can't start another program. Open the app from the Homebrew Menu."); return 0; }
+    if (!port_prepare(pt, gdir, nro, ROOT, args, sizeof(args), why, whylen)) {
+        if (!why[0]) snprintf(why, whylen, "Couldn't get %s ready.", pt->name);
+        return 0;
+    }
+#ifdef __SWITCH__
+    if (R_FAILED(envSetNextLoad(nro, args))) { snprintf(why, whylen, "Couldn't hand the game to %s.", pt->name); return 0; }
+#else
+    snprintf(why, whylen, "The desktop preview doesn't start %s.", pt->name);
+    return 0;
+#endif
+    if ((f = fopen("sdmc:/switch/SteamNX/last-played.txt", "w"))) {
+        fprintf(f, "exe=%s\nport=%s\nport-file=%s\n", exe, pt->name, nro);
+        fclose(f);
+    }
+    steplog("launch: handing over to the fan-made port %s", pt->name);
+    return 1;
+}
+
 /* Verify and update. Steam's engine resumes a download from files already in
  * its staging folder, checking each one (size and SHA-1) against the current
  * manifests and fetching only what is missing, damaged or changed. So the
@@ -1314,10 +1344,10 @@ static void feed_build(const uint32_t *apps, size_t n)
 
 /* ---------- app ---------- */
 enum screen { S_SIGNIN, S_LIBRARY, S_GAME, S_PROPS, S_EXES, S_CONFIRM, S_AUTORUN, S_HOME, S_NEWS, S_ARTICLE, S_PERF, S_UPDATE, S_OFFLINE, S_CLOUD, S_LOGS, S_LAUNCH, S_CHAT };
-enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL, C_FORWARDER32, C_INFO, C_STEAM_DRM, C_INSTALL_64 };
-enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS };
+enum confirm { C_NONE, C_LOGOUT, C_UNINSTALL, C_DELETE_DL, C_VERIFY, C_INSTALL_LOW, C_LAUNCH_STEAMAPI, C_EXIT_DL, C_FORWARDER32, C_INFO, C_STEAM_DRM, C_INSTALL_64, C_PORT };
+enum act { A_PLAY, A_INSTALL, A_RESUME_DL, A_PAUSE, A_RESUME, A_RESTART, A_DELETE_DL, A_PROPS, A_VERIFY, A_UNINSTALL, A_NEWS, A_PORT };
 static const char *const act_label[] = {"Play", "Install", "Resume download", "Pause", "Resume", "Start over",
-                                        "Delete download", "Properties", "Verify and update", "Uninstall", "News"};
+                                        "Delete download", "Properties", "Verify and update", "Uninstall", "News", "Fan-made port"};
 
 int main(int argc, char **argv)
 {
@@ -1343,6 +1373,8 @@ int main(int argc, char **argv)
     u64 dlg_fwd = 0, l_forwarder = 0;
     int dlg_low = 0; /* the download asked about also needs more space than is free */
     int l_engine = 0; /* this Play goes to a carried engine (ENG_...) */
+    const struct port *l_port = NULL, *dlg_port = NULL; /* this Play goes to a fan-made port */
+    char l_port_nro[600] = "";
     /* Crash logs: shown first after a run that didn't close normally, and
      * before sign-in then, since the crash came after it. */
     int crashed = 0, root_set = 0, lg_started = 0;
@@ -1351,7 +1383,7 @@ int main(int argc, char **argv)
     uint32_t play_app = 0;
     enum screen play_back = S_GAME;
     /* The loading screen: cloud saves, then the file checks, then SteamNX closes. */
-    enum { L_SYNC, L_CHECK, L_CHECKING, L_CLOSE } l_phase = L_SYNC;
+    enum { L_SYNC, L_CHECK, L_CHECKING, L_PORTDL, L_CLOSE } l_phase = L_SYNC;
     int launching = 0;
     Uint32 l_t0 = 0;
     char l_note[200] = "";
@@ -1799,6 +1831,7 @@ int main(int argc, char **argv)
                     play_app = app;
                     play_back = S_OFFLINE;
                     l_forwarder = 0;
+                    l_port = NULL;
                     l_engine = engine_carried(app);
                     if (l_engine) want_play = 1;
                     else if ((pp = play_problem(exe, inst[off_sel].name, dlg_title, sizeof(dlg_title), dlg_msg, sizeof(dlg_msg), &dlg_fwd)))
@@ -2461,13 +2494,27 @@ int main(int argc, char **argv)
                     if (got == 2) snprintf(l_note, sizeof(l_note), "Big game: SteamNX set low settings to help it run. You can change them in Properties, Performance.");
                     if (perf_sync_box64(launch_exe)) steplog("perf: Box64 options file updated for app %u", (unsigned)play_app);
                     /* what would send the game straight to Autorun's menu */
-                    if (l_engine) ; /* the carried engines don't use Autorun */
+                    if (l_engine || l_port) ; /* the carried engines and ports don't use Autorun */
                     else if (kind != AUTORUN_NONE && !autorun_ready(ROOT, machine == 64 ? 64 : 32, kind, perf_uses_box64(launch_exe), why, sizeof(why)))
                         steplog("launch: Autorun not ready");
                     else if (autorun_components_pending(ROOT) && !l_note[0])
                         snprintf(l_note, sizeof(l_note), "Autorun sets up its Windows components once first, then starts the game by itself.");
                 }
-                if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
+                if (l_port && !why[0] && !port_file_ok(l_port, l_port_nro)) {
+                    /* its file from its author's release first */
+                    if (port_fetch_start(l_port, l_port_nro)) { l_phase = L_PORTDL; steplog("port: downloading %s for app %u", l_port->asset, (unsigned)play_app); }
+                    else snprintf(why, sizeof(why), "Couldn't start downloading %s.", l_port->name);
+                }
+                else if (l_port) {
+                    if (!why[0] && port_launch(l_port, play_app, launch_exe, l_port_nro, why, sizeof(why))) {
+                        steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
+                        recent_add(play_app);
+                        steplog("launch: checks done after %u ms, closing SteamNX", (unsigned)(now - l_t0));
+                        l_phase = L_CLOSE;
+                        launching = 1;
+                    }
+                }
+                else if (ar.job != AUTORUN_IDLE) snprintf(why, sizeof(why), "Wait for the Autorun setup to finish.");
                 else if (!why[0] && (l_engine ? engine_launch(l_engine, play_app, launch_exe, why, sizeof(why)) :
                                      l_forwarder ? forwarder_handover(launch_exe, why, sizeof(why)) : launch(launch_exe, why, sizeof(why)))) {
                     steam_cloud_mark_played(ROOT, play_app); /* its saves go up next time */
@@ -2480,6 +2527,25 @@ int main(int argc, char **argv)
                     steplog("launch: stopped: %s", why);
                     snprintf(toast, sizeof(toast), "%s", why);
                     toast_until = now + 6000;
+                    screen = play_back;
+                }
+            }
+            if (l_phase == L_PORTDL) {
+                unsigned long long got = 0, all = 0;
+                char why[256] = "", a[32], b[32];
+                int r = port_fetch_poll(&got, &all, why, sizeof(why));
+                if (!all) all = l_port ? l_port->size : 1;
+                step = "Downloading the fan-made port";
+                frac = 0.62 + 0.04 * (double)(got > all ? all : got) / (double)all;
+                human(got, a); human(all, b);
+                snprintf(line, sizeof(line), "%s from github.com/%s: %s of %s. B to cancel.", l_port ? l_port->name : "", l_port ? l_port->repo : "", a, b);
+                note = line;
+                if (down & HidNpadButton_B) port_fetch_cancel();
+                if (r == 1) l_phase = L_CHECKING;
+                else if (r < 0) {
+                    steplog("launch: stopped: %s", why);
+                    snprintf(toast, sizeof(toast), "%s", why);
+                    toast_until = now + 8000;
                     screen = play_back;
                 }
             }
@@ -2630,7 +2696,7 @@ int main(int argc, char **argv)
                 "", "", "",
             };
             static const char *const yes[] = {"", "Log out", "Uninstall", "Delete", "Verify", "Install anyway", "Play anyway", "Exit",
-                                              "Start it there", "OK", "Play anyway", "Download anyway"};
+                                              "Start it there", "OK", "Play anyway", "Download anyway", "Play"};
             const int dyn = confirm >= C_FORWARDER32, one = confirm == C_INFO;
             const struct steam_game *bg = NULL;
             int cw, yw, cx;
@@ -2689,6 +2755,12 @@ int main(int argc, char **argv)
                     else { if (!play_app) play_app = game.app_id; l_forwarder = c == C_FORWARDER32 ? dlg_fwd : 0; l_engine = 0; want_play = 1; }
                     break;
                 case C_INFO: break;
+                case C_PORT:
+                    if (dlg_port && port_for(game.app_id) == dlg_port) {
+                        play_app = game.app_id; play_back = S_GAME;
+                        l_port = dlg_port; l_engine = 0; l_forwarder = 0; want_play = 1;
+                    }
+                    break;
                 case C_INSTALL_64:
                     if (dlg_low) { confirm = C_INSTALL_LOW; screen = S_CONFIRM; dlg_sel = 0; }
                     else if (steam_provider_install(p, game.app_id)) snprintf(dl_name, sizeof(dl_name), "%s", game.name);
@@ -2970,7 +3042,7 @@ int main(int argc, char **argv)
                 if (removing) {
                 } else if (active) { acts[nact++] = A_PAUSE; acts[nact++] = A_DELETE_DL; }
                 else if (stopped) { if (!dl.stuck) acts[nact++] = A_RESUME; acts[nact++] = A_RESTART; acts[nact++] = A_DELETE_DL; }
-                else if (installed) { acts[nact++] = A_PLAY; acts[nact++] = A_PROPS; acts[nact++] = A_VERIFY; acts[nact++] = A_UNINSTALL; }
+                else if (installed) { acts[nact++] = A_PLAY; if (port_for(game.app_id)) acts[nact++] = A_PORT; acts[nact++] = A_PROPS; acts[nact++] = A_VERIFY; acts[nact++] = A_UNINSTALL; }
                 else if (ready && av.windows) { acts[nact++] = partial ? A_RESUME_DL : A_INSTALL; if (partial) acts[nact++] = A_DELETE_DL; }
                 if (!removing) acts[nact++] = A_NEWS;
                 for (sig = nact, k = 0; k < nact; ++k) sig = sig * 11 + acts[k];
@@ -2983,7 +3055,8 @@ int main(int argc, char **argv)
                 x += chip(x, 178 + oy, installed ? "Installed" : active ? "Downloading" : (stopped || partial) ? "Paused" : "Not installed",
                           installed ? C_GOOD : active ? C_ACCENT : (stopped || partial) ? C_WARN : C_DIM) + 10;
                 if (game.shared) x += chip(x, 178 + oy, "Steam Family", C_DIM) + 10;
-                chip(x, 178 + oy, engine_of(game.app_id) ? engines[engine_of(game.app_id)].chip : "Starts with Autorun", C_ACCENT);
+                x += chip(x, 178 + oy, engine_of(game.app_id) ? engines[engine_of(game.app_id)].chip : "Starts with Autorun", C_ACCENT) + 10;
+                if (port_for(game.app_id)) chip(x, 178 + oy, "Fan-made port", C_DIM);
 
                 /* numbers */
                 human(freeb, b);
@@ -3037,6 +3110,12 @@ int main(int argc, char **argv)
                     if (!runtime) note(px + 24, &ny, C_BAD, pw - 48, "Autorun isn't installed yet. Press Play to set it up.");
                     if (!full_memory()) note(px + 24, &ny, C_WARN, pw - 48, "Applet mode gives games less memory. Open this app by holding R while starting a game.");
                     if (ny == y + 72) note(px + 24, &ny, C_GOOD, pw - 48, engine_of(game.app_id) ? engines[engine_of(game.app_id)].about : "Starts through Autorun.");
+                    if (port_for(game.app_id)) {
+                        const struct port *pt = port_for(game.app_id);
+                        char pl[220];
+                        snprintf(pl, sizeof(pl), "A fan-made Switch port, %s by %s, can also play it: choose Fan-made port.", pt->name, pt->author);
+                        note(px + 24, &ny, C_DIM, pw - 48, pl);
+                    }
                 } else if (partial) {
                     text(f_big, px + 24, y, C_WARN, AL_LEFT, 0, "Partly downloaded");
                     text_wrap(f_small, px + 24, y + 46, C_DIM, pw - 48, "Choose Resume download to carry on. What's already downloaded is kept and checked.");
@@ -3148,6 +3227,7 @@ int main(int argc, char **argv)
                             play_app = game.app_id;
                             play_back = S_GAME;
                             l_forwarder = 0;
+                            l_port = NULL;
                             l_engine = engine_carried(game.app_id);
                             if (l_engine) want_play = 1;
                             else if ((pp = play_problem(exe, game.name, dlg_title, sizeof(dlg_title), dlg_msg, sizeof(dlg_msg), &dlg_fwd)))
@@ -3157,6 +3237,35 @@ int main(int argc, char **argv)
                             if (why[0]) { snprintf(toast, sizeof(toast), "%s", why); toast_until = now + 6000; }
                         }
                         break;
+                    case A_PORT: {
+                        /* a fan-made port, its own Play choice: what it is and who made it first */
+                        const struct port *pt = port_for(game.app_id);
+                        char nro[600] = "", gdir[512] = "", sz[32];
+                        if (!pt) break;
+                        steam_storage_directory(ROOT, game.app_id, gdir);
+                        port_nro_path(pt, gdir, nro, sizeof(nro));
+                        dlg_port = pt;
+                        snprintf(launch_exe, sizeof(launch_exe), "%s", exe);
+                        snprintf(l_port_nro, sizeof(l_port_nro), "%s", nro);
+                        if (pt->place == PORT_COMPUTER && !port_file_ok(pt, nro)) {
+                            snprintf(dlg_title, sizeof(dlg_title), "%s needs a step on a computer", pt->name);
+                            snprintf(dlg_msg, sizeof(dlg_msg), "%s by %s is a fan-made Switch port of %s. %s It's at github.com/%s. "
+                                     "Once its own steps put it at %s, this button starts it.", pt->name, pt->author, pt->game, pt->how, pt->repo, pt->built_nro);
+                            confirm = C_INFO; back = S_GAME; screen = S_CONFIRM; dlg_sel = 1;
+                        } else {
+                            human(pt->size, sz);
+                            snprintf(dlg_title, sizeof(dlg_title), "Play with %s?", pt->name);
+                            if (pt->place == PORT_COMPUTER || port_file_ok(pt, nro))
+                                snprintf(dlg_msg, sizeof(dlg_msg), "%s by %s is a fan-made Switch port that plays this game's own files. It isn't part of SteamNX and hasn't been tested on this Switch. "
+                                         "SteamNX closes and starts it.", pt->name, pt->author);
+                            else
+                                snprintf(dlg_msg, sizeof(dlg_msg), "%s by %s is a fan-made Switch port that plays this game's own files. It isn't part of SteamNX and hasn't been tested on this Switch. "
+                                         "SteamNX downloads it (%s) from its author's release %s at github.com/%s, checks it, then starts it. License: %s.",
+                                         pt->name, pt->author, sz, pt->tag, pt->repo, pt->license);
+                            confirm = C_PORT; back = S_GAME; screen = S_CONFIRM; dlg_sel = 0;
+                        }
+                        break;
+                    }
                     case A_INSTALL:
                     case A_RESUME_DL:
                         /* a game with only a 64-bit Windows version, on an Autorun that runs 32-bit programs only: said before the download */

@@ -40,6 +40,11 @@ enum autorun_update_result steamnx_update_check( struct autorun_release *release
         autorun_update_progress progress, void *opaque );
 enum autorun_update_result steamnx_update_download( const struct autorun_release *release,
         const char *part, autorun_update_progress progress, void *opaque );
+/* A fan-made port's file from https://github.com/<repo>/releases/download/<tag>/<asset>,
+ * checked against size and sha256 (lower-case hex). */
+enum autorun_update_result port_file_download( const char *repo, const char *tag, const char *asset,
+        unsigned long long size, const char *sha256, const char *part,
+        autorun_update_progress progress, void *opaque );
 const char *autorun_update_error( enum autorun_update_result result );
 
 #endif

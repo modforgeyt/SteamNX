@@ -114,6 +114,11 @@ void steam_provider_app_status(struct steam_provider *p, struct steam_app_view *
   /* Factorio as a game with only a 64-bit version, the others with both */
   o->has64 = 1; o->has32 = inspected != 427520; o->arch = o->has32 ? 32 : 64; }
 void steam_app_prefer32(int on) { (void)on; }
+/* no downloads in the preview */
+#include "ports_fetch.h"
+int port_fetch_start(const struct port *p, const char *nro) { (void)p; (void)nro; return 0; }
+int port_fetch_poll(unsigned long long *d, unsigned long long *t, char *why, size_t cap) { (void)d; (void)t; if (why && cap) why[0] = 0; return -1; }
+void port_fetch_cancel(void) {}
 int steam_provider_install(struct steam_provider *p, uint32_t a) { (void)p; (void)a; return 1; }
 void steam_provider_pause_download(struct steam_provider *p) { (void)p; }
 void steam_provider_cancel_download(struct steam_provider *p) { (void)p; }

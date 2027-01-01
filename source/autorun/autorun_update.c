@@ -458,6 +458,36 @@ static enum autorun_update_result download_verified( const struct release_source
     return result;
 }
 
+/* A fan-made port's file from its author's GitHub release (ports.c): the
+ * address made from the repository, tag and file name in SteamNX's list, and
+ * the file checked against the size and SHA-256 pinned there. part is kept
+ * only when everything matched. */
+enum autorun_update_result port_file_download( const char *repo, const char *tag, const char *asset,
+        unsigned long long size, const char *sha256, const char *part,
+        autorun_update_progress callback, void *opaque )
+{
+    char prefix[320];
+    struct autorun_release release;
+    struct release_source src = { NULL, prefix, "SteamNX-Ports", NULL, 256u * 1024u * 1024u };
+    const char *s;
+
+    if (!repo || !tag || !asset || !sha256 || !part) return AUTORUN_UPDATE_INVALID;
+    /* owner/name, a tag and a file name of plain characters only */
+    for (s = repo; *s; s++) if (!isalnum( (unsigned char)*s ) && !strchr( "-_./", *s )) return AUTORUN_UPDATE_INVALID;
+    for (s = tag; *s; s++) if (!isalnum( (unsigned char)*s ) && !strchr( "-_.", *s )) return AUTORUN_UPDATE_INVALID;
+    for (s = asset; *s; s++) if (!isalnum( (unsigned char)*s ) && !strchr( "-_.", *s )) return AUTORUN_UPDATE_INVALID;
+    if (!strchr( repo, '/' ) || strchr( strchr( repo, '/' ) + 1, '/' ) || strstr( repo, ".." ) || strstr( tag, ".." ) || strstr( asset, ".." ))
+        return AUTORUN_UPDATE_INVALID;
+    memset( &release, 0, sizeof(release) );
+    if ((size_t)snprintf( prefix, sizeof(prefix), "https://github.com/%s/releases/download/", repo ) >= sizeof(prefix) ||
+        (size_t)snprintf( release.url, sizeof(release.url), "%s%s/%s", prefix, tag, asset ) >= sizeof(release.url) ||
+        strlen( sha256 ) != 64)
+        return AUTORUN_UPDATE_INVALID;
+    snprintf( release.digest, sizeof(release.digest), "%s", sha256 );
+    release.size = size;
+    return download_verified( &src, &release, part, callback, opaque );
+}
+
 enum autorun_update_result autorun_update_download( const char *runtime_dir,
         const struct autorun_release *release, char *path, size_t path_size,
         autorun_update_progress callback, void *opaque )

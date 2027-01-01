@@ -231,6 +231,7 @@ static const struct { const char *id, *version; } builds_known[] = {
     {"4737cfef66bcedf3b55d890c9dce4944839c90d3", "1.2.4"}, {"c24e077b1e8cd7eb8c4e00b70b431b2d0bcedce1", "1.2.5"},
     {"61770fb8a45805527457e2716798ff1729121815", "1.2.6"},
     {"c40e1fa4adbbb76d5d17efc11720384c31b94f3d", "1.2.7"},
+    {"4f87a51ca566b819204550c725247aa623844b3a", "1.3.0"},
 };
 static char self_id[41];
 static int self_bits;
