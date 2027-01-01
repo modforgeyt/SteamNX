@@ -38,7 +38,7 @@ static const struct port list[] = {
     {3405340, "Megabonk", "OpenBonk NX", "falk (on OpenBonk and Project Dream NX)", "no license file",
      "falk/openbonk-nx", NULL, NULL, NULL, 0, PORT_COMPUTER, PORT_SETUP_NONE, NULL,
      "sdmc:/switch/openbonk-unity/openbonk-unity.nro",
-     "It is built on a Linux PC with Docker from your own copy: use its Unity build (switch/build.sh --unity), which compiles from your copy. Keep its OpenBonk.apk private: it holds your game files."},
+     "It's built once on a Linux PC with Docker and Unity, from the Linux version of Megabonk installed through Steam. It takes the art, sound and data from your copy and the game's scripts from its own project. Keep its OpenBonk.apk private."},
 };
 
 size_t port_count(void) { return sizeof(list) / sizeof(list[0]); }

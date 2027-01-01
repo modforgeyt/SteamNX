@@ -30,9 +30,15 @@ Fan-made port starts it, and until then it says what the step is.
 |---|---|---|---|
 | Stardew Valley (413150) | SVPC-NX, zxkzxx, on exelix11's mono-nx (MIT) | SMAPI 4.5.2 installed into the game on a PC, then files copied as its page says | `sdmc:/switch/SVPC-NX/SVPC-NX.nro` |
 | Buckshot Roulette (2835570) | Buckshot Roulette NX, HolyJoey (GPL-3.0) | its builder website makes the pack from your game file in the browser | `sdmc:/switch/buckshot_roulette/buckshot_roulette.nro` |
-| Megabonk (3405340) | OpenBonk NX, falk, on OpenBonk and Project Dream NX (no license file) | built on a Linux PC with Docker; SteamNX points only to its Unity build, which compiles from your own copy | `sdmc:/switch/openbonk-unity/openbonk-unity.nro` |
+| Megabonk (3405340) | OpenBonk NX, falk, on martin2844's OpenBonk and Project Dream NX (no license file) | built on a Linux PC with Docker and Unity (`switch/build.sh --unity`), from the Linux version of Megabonk installed through Steam | `sdmc:/switch/openbonk-unity/openbonk-unity.nro` |
 
-OpenBonk's `OpenBonk.apk` holds your game files: keep it private.
+OpenBonk NX's Unity build takes the art, sound and data from your copy; the
+game's scripts come from the project itself (rebuilt C#, from OpenBonk). It
+checks the game's Linux language files by their exact contents, so a Windows
+or Proton install, or a newer game version, stops its build. SteamNX points
+only to this build, not to its simple one, and carries or downloads nothing
+from the project: it only starts what is on the card. Its `OpenBonk.apk`
+holds your game files: keep it private.
 
 ## Left out, and why
 
@@ -48,7 +54,7 @@ OpenBonk's `OpenBonk.apk` holds your game files: keep it private.
   Switch download page couldn't be read from here, so neither the file nor
   how it reads the remastered releases could be checked.
 - **Megabonk without a Unity licence** (OpenBonk NX's simple build): it uses a
-  ready-made build of the game's code from someone else. **megakip/megabonk-port**:
+  ready-made Android build of the game's code from someone else. **megakip/megabonk-port**:
   no license for most of it, and only one level.
 - **Half-Life 2, Counter-Strike: Source, Team Fortress 2**: their Switch ports
   need engine files from an unofficial Android build.
